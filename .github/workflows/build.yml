@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Build the unchanged release version instead of a development build
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      GPC_BUILD_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.release && 'release' || 'dev' }}
+      GPC_BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev
+      - name: Test
+        run: cargo test --locked
+      - name: Build Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist
+          Copy-Item target/release/GimpPaletteConverter*.exe dist/
+      - name: Build Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          mkdir -p dist
+          tar -czf dist/GimpPaletteConverter-linux-x86_64.tar.gz -C target/release GimpPaletteConverter GimpPaletteConverter-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GimpPaletteConverter-${{ runner.os }}-${{ env.GPC_BUILD_CHANNEL }}-${{ github.run_number }}
+          path: dist/*
