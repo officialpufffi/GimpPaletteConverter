@@ -1,4 +1,5 @@
 name: Build
+run-name: ${{ inputs.release && 'Release build' || 'Development build' }}
 
 on:
   push:
@@ -14,14 +15,35 @@ permissions:
   contents: read
 
 jobs:
+  metadata:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GPC_BUILD_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.release && 'release' || 'dev' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      number: ${{ steps.version.outputs.number }}
+      label: ${{ steps.version.outputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine version and development number
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/build_metadata.py
   build:
+    needs: metadata
     strategy:
       matrix:
         os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     env:
       GPC_BUILD_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.release && 'release' || 'dev' }}
-      GPC_BUILD_NUMBER: ${{ github.run_number }}
+      GPC_BUILD_NUMBER: ${{ needs.metadata.outputs.number }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,15 +58,52 @@ jobs:
         run: |
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force dist
-          Copy-Item target/release/GimpPaletteConverter*.exe dist/
+          $packageVersion = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $packageVersion) { throw 'Package version was not found.' }
+          $suffix = if ($env:GPC_BUILD_CHANNEL -eq 'release') { '' } else { "-v$packageVersion-dev.$env:GPC_BUILD_NUMBER" }
+          $outputDirectory = if ($env:GPC_BUILD_CHANNEL -eq 'release') { 'dist/release/windows' } else { "dist/dev/$packageVersion-dev.$env:GPC_BUILD_NUMBER/windows" }
+          New-Item -ItemType Directory -Force $outputDirectory
+          Copy-Item target/release/GimpPaletteConverter.exe "$outputDirectory/GimpPaletteConverter$suffix.exe"
+          Copy-Item target/release/GimpPaletteConverter-cli.exe "$outputDirectory/GimpPaletteConverter-cli$suffix.exe"
+      - name: Package Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco upgrade innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = '${{ needs.metadata.outputs.version }}'
+          $buildVersion = if ($env:GPC_BUILD_CHANNEL -eq 'release') { $version } else { "$version-dev.$env:GPC_BUILD_NUMBER" }
+          $suffix = if ($env:GPC_BUILD_CHANNEL -eq 'release') { '' } else { "-v$buildVersion" }
+          $outputDirectory = if ($env:GPC_BUILD_CHANNEL -eq 'release') { 'dist/release/windows' } else { "dist/dev/$buildVersion/windows" }
+          ./installer/build-installer.ps1 -BinaryDirectory $outputDirectory -BuildVersion $buildVersion -GuiName "GimpPaletteConverter$suffix.exe" -CliName "GimpPaletteConverter-cli$suffix.exe"
       - name: Build Linux
         if: runner.os == 'Linux'
         run: |
           cargo build --release --locked
           mkdir -p dist
-          tar -czf dist/GimpPaletteConverter-linux-x86_64.tar.gz -C target/release GimpPaletteConverter GimpPaletteConverter-cli
+          package_version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          test -n "$package_version"
+          suffix=""
+          if [ "$GPC_BUILD_CHANNEL" != release ]; then
+            suffix="-v$package_version-dev.$GPC_BUILD_NUMBER"
+          fi
+          output_dir=dist/release/linux
+          if [ "$GPC_BUILD_CHANNEL" != release ]; then
+            output_dir="dist/dev/$package_version-dev.$GPC_BUILD_NUMBER/linux"
+          fi
+          mkdir -p "$output_dir"
+          cp target/release/GimpPaletteConverter "$output_dir/GimpPaletteConverter$suffix"
+          cp target/release/GimpPaletteConverter-cli "$output_dir/GimpPaletteConverter-cli$suffix"
+          cp install.sh "$output_dir/install.sh"
+          chmod +x "$output_dir/install.sh"
+          if [ "$GPC_BUILD_CHANNEL" = release ]; then
+            tar -czf "$output_dir/GimpPaletteConverter-linux-x86_64.tar.gz" -C "$output_dir" "GimpPaletteConverter$suffix" "GimpPaletteConverter-cli$suffix" install.sh
+          else
+            tar -czf "$output_dir/GimpPaletteConverter$suffix-linux-x86_64.tar.gz" -C "$output_dir" "GimpPaletteConverter$suffix" "GimpPaletteConverter-cli$suffix" install.sh
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: GimpPaletteConverter-${{ runner.os }}-${{ env.GPC_BUILD_CHANNEL }}-${{ github.run_number }}
-          path: dist/*
+          name: GimpPaletteConverter-${{ runner.os }}-${{ needs.metadata.outputs.label }}-attempt-${{ github.run_attempt }}
+          path: |
+            dist/**/*.exe
+            dist/**/*.tar.gz

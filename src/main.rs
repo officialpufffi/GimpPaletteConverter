@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod palette;
+mod settings;
+mod updater;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
 use palette::{Entry, Palette};
 use std::{io::Cursor, path::PathBuf};
 
 const ACCENT: Color32 = Color32::from_rgb(113, 173, 255);
-const MUTED: Color32 = Color32::from_rgb(151, 164, 185);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -23,15 +24,11 @@ fn main() -> eframe::Result {
         "GimpPaletteConverter",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
             let mut style = (*cc.egui_ctx.style()).clone();
             style.spacing.item_spacing = Vec2::new(12.0, 12.0);
             style.spacing.button_padding = Vec2::new(15.0, 10.0);
-            style.visuals.panel_fill = Color32::from_rgb(23, 28, 38);
-            style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(40, 49, 65);
-            style.visuals.selection.bg_fill = Color32::from_rgb(46, 80, 125);
             cc.egui_ctx.set_style(style);
-            let mut app = PaletteApp::default();
+            let mut app = PaletteApp::new(&cc.egui_ctx);
             if let Some(path) = std::env::args_os().nth(1) {
                 app.load(PathBuf::from(path));
             }
@@ -54,6 +51,7 @@ fn icon() -> egui::IconData {
 }
 
 struct PaletteApp {
+    preferences: settings::Preferences,
     palette: Option<Palette>,
     source: Option<PathBuf>,
     columns: usize,
@@ -66,9 +64,10 @@ struct PaletteApp {
     search: String,
 }
 
-impl Default for PaletteApp {
-    fn default() -> Self {
+impl PaletteApp {
+    fn new(ctx: &egui::Context) -> Self {
         Self {
+            preferences: settings::Preferences::new(ctx),
             palette: None,
             source: None,
             columns: 8,
@@ -181,7 +180,10 @@ impl PaletteApp {
         });
         ui.add_space(12.0);
         ui.heading("Choose a palette");
-        ui.label(RichText::new(palette::gimp_root().to_string_lossy()).color(MUTED));
+        ui.label(
+            RichText::new(palette::gimp_root().to_string_lossy())
+                .color(ui.visuals().weak_text_color()),
+        );
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Search palettes or GIMP version…")
@@ -194,7 +196,7 @@ impl PaletteApp {
                 self.skipped
             ))
             .small()
-            .color(MUTED),
+            .color(ui.visuals().weak_text_color()),
         );
         let query = self.search.trim().to_lowercase();
         let mut selected = None;
@@ -211,7 +213,7 @@ impl PaletteApp {
                     }
                     shown += 1;
                     let frame = egui::Frame::new()
-                        .fill(Color32::from_rgb(32, 39, 53))
+                        .fill(ui.visuals().widgets.noninteractive.bg_fill)
                         .corner_radius(8)
                         .inner_margin(14);
                     let response = frame
@@ -225,7 +227,7 @@ impl PaletteApp {
                                         entry.version,
                                         entry.palette.colors.len()
                                     ))
-                                    .color(MUTED),
+                                    .color(ui.visuals().weak_text_color()),
                                 );
                             });
                             let (rect, _) = ui.allocate_exact_size(
@@ -268,10 +270,9 @@ impl PaletteApp {
     }
 
     fn main_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("GimpPaletteConverter").size(30.0).strong());
         ui.label(
             RichText::new("Your GIMP colors, ready for anything.")
-                .color(MUTED)
+                .color(ui.visuals().weak_text_color())
                 .size(15.0),
         );
         ui.add_space(16.0);
@@ -304,7 +305,7 @@ impl PaletteApp {
                     egui::Button::new(RichText::new("Save PNG…").color(if valid {
                         Color32::WHITE
                     } else {
-                        MUTED
+                        ui.visuals().weak_text_color()
                     }))
                     .fill(Color32::from_rgb(44, 91, 158)),
                 )
@@ -324,18 +325,18 @@ impl PaletteApp {
                     self.columns * self.size,
                     rows * self.size
                 ))
-                .color(MUTED),
+                .color(ui.visuals().weak_text_color()),
             );
             if let Err(error) = palette.dimensions(self.columns, self.size) {
                 ui.colored_label(Color32::from_rgb(255, 160, 150), error);
             }
         } else {
-            ui.label(RichText::new("No palette selected").color(MUTED));
+            ui.label(RichText::new("No palette selected").color(ui.visuals().weak_text_color()));
         }
         ui.add_space(8.0);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
         ui.painter()
-            .rect_filled(rect, 10, Color32::from_rgb(30, 37, 49));
+            .rect_filled(rect, 10, ui.visuals().extreme_bg_color);
         if let Some(palette) = &self.palette {
             let rows = palette.colors.len().div_ceil(self.columns);
             let space = rect.shrink(24.0);
@@ -359,7 +360,7 @@ impl PaletteApp {
                     .colors
                     .get(index)
                     .map(|[r, g, b]| Color32::from_rgb(*r, *g, *b))
-                    .unwrap_or(Color32::from_rgb(53, 62, 78));
+                    .unwrap_or(ui.visuals().faint_bg_color);
                 ui.painter().rect_filled(bounds, 0, color);
             }
         } else {
@@ -368,14 +369,14 @@ impl PaletteApp {
                 Align2::CENTER_CENTER,
                 "Drop a .gpl palette here",
                 FontId::proportional(21.0),
-                Color32::from_rgb(225, 233, 245),
+                ui.visuals().text_color(),
             );
             ui.painter().text(
                 rect.center() + Vec2::new(0.0, 20.0),
                 Align2::CENTER_CENTER,
                 "or click to browse your palettes",
                 FontId::proportional(14.0),
-                MUTED,
+                ui.visuals().weak_text_color(),
             );
             if response.clicked() {
                 self.open_library();
@@ -386,6 +387,29 @@ impl PaletteApp {
 
 impl eframe::App for PaletteApp {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.preferences.tick(ctx);
+        if self.preferences.open && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.preferences.open = false;
+        }
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin::symmetric(28, 16)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("GimpPaletteConverter").size(26.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if settings::gear(ui, self.preferences.open).clicked() {
+                            if !self.preferences.open {
+                                self.library = false;
+                            }
+                            self.preferences.open = !self.preferences.open;
+                        }
+                    });
+                });
+            });
         if let Some(path) = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -398,23 +422,33 @@ impl eframe::App for PaletteApp {
             self.library = false;
         }
         egui::TopBottomPanel::bottom("footer")
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 16)))
+            .frame(
+                egui::Frame::new()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin::symmetric(28, 16)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.hyperlink_to("GitHub", "https://github.com");
+                        ui.hyperlink_to("GitHub", settings::REPOSITORY);
                         ui.label(
-                            RichText::new(concat!("v", env!("GPC_DISPLAY_VERSION"))).color(MUTED),
+                            RichText::new(concat!("v", env!("GPC_DISPLAY_VERSION")))
+                                .color(ui.visuals().weak_text_color()),
                         );
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(&self.status).color(
-                                    if self.error {
-                                        Color32::from_rgb(255, 160, 150)
-                                    } else {
-                                        MUTED
-                                    },
-                                ))
+                                egui::Label::new(
+                                    RichText::new(
+                                        self.preferences.activity().unwrap_or(&self.status),
+                                    )
+                                    .color(
+                                        if self.error && self.preferences.activity().is_none() {
+                                            Color32::from_rgb(255, 160, 150)
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        },
+                                    ),
+                                )
                                 .wrap(),
                             );
                         });
@@ -424,16 +458,19 @@ impl eframe::App for PaletteApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(23, 28, 38))
+                    .fill(ctx.style().visuals.panel_fill)
                     .inner_margin(28),
             )
             .show(ctx, |ui| {
-                if self.library {
+                if self.preferences.open {
+                    self.preferences.settings_ui(ui, ctx);
+                } else if self.library {
                     self.library_ui(ui);
                 } else {
                     self.main_ui(ui);
                 }
             });
+        self.preferences.show_notification(ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
@@ -449,6 +486,9 @@ impl eframe::App for PaletteApp {
                 Color32::WHITE,
             );
         }
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.preferences.install_pending();
     }
 }
 

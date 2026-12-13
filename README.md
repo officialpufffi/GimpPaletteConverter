@@ -4,38 +4,53 @@ A small Rust desktop app that converts GIMP `.gpl` palettes into PNG images. Ope
 
 ## Install
 
-**Windows x64:** Download `GimpPaletteConverter.exe` from this repository's Releases page and run it. No installer or .NET runtime is required.
+**Windows x64:** Download the Windows installer (`*-setup.exe`) from Releases. It installs the GUI and CLI for your user under `%LOCALAPPDATA%\Programs\GimpPaletteConverter`, creates a Start menu entry for Windows Search, and adds an uninstaller under Installed apps. It adds a CLI launcher to your user PATH automatically; open a new terminal to use it from any folder. No administrator rights or .NET runtime are required. Installing a newer version replaces the existing installation; development installers use a separate folder and Start menu entry. Uninstalling removes the installed files, shortcut and installer-added PATH entry, while keeping your settings and other PATH entries.
+
+For portable use, download `GimpPaletteConverter.exe` and optionally `GimpPaletteConverter-cli.exe` instead. Run them directly; they create no Start menu shortcuts or installation entries. Shortcuts created by older builds are not automatically removed.
 
 **Linux x64:** Download and extract the Linux archive from Releases, then run:
 
 ```bash
-chmod +x GimpPaletteConverter
-./GimpPaletteConverter
+bash install.sh
 ```
+
+The Linux installer copies both executables under `~/.local/share/GimpPaletteConverter` and links their commands into `~/.local/bin`, without `sudo`. When needed, it adds this directory to PATH for Bash, Zsh or Fish. Open a new terminal after installation, then run `GimpPaletteConverter` or `GimpPaletteConverter-cli`. Use `bash install.sh --uninstall` from the extracted archive to remove the installation; add `--dev` for development builds. Settings and shared PATH configuration are kept. Use `--help` for custom prefix and PATH options. For portable use, skip installation and run `./GimpPaletteConverter` directly.
 
 If no download is available yet, build from source below. Linux needs a graphical desktop with OpenGL and an XDG file chooser portal (usually included with GNOME/KDE). On Debian/Ubuntu, install missing runtime components with `sudo apt install libgl1 libxkbcommon0 libwayland-client0 xdg-desktop-portal xdg-desktop-portal-gtk`.
 
 Palettes are discovered under `%APPDATA%\GIMP` on Windows and `$XDG_CONFIG_HOME/GIMP` (default: `~/.config/GIMP`) on Linux, including version subfolders. The usual Linux Flatpak configuration folder is also searched. Other palettes can be opened through **Browse files**.
 
+## Settings
+
+The gear button in the upper right opens a centered settings page in the main view. There is no floating settings window. Use **Back to palette**, Escape, or the gear to return. Choose Light or Dark, enable automatic update checks and installation, or use **Check for updates**. Settings are saved in `%APPDATA%\GimpPaletteConverter\settings.json` on Windows and `$XDG_CONFIG_HOME/GimpPaletteConverter/settings.json` (default: `~/.config/GimpPaletteConverter/settings.json`) on Linux.
+
+**Check automatically** checks at startup and once a day while the app is open. **Automatic updates** also downloads newer stable releases and installs them when the app closes. Enabling it enables automatic checks; disabling automatic checks disables automatic updates. Automatic installation is paused in development builds, where updates must be started manually.
+
+Manual checks always offer **Update now**, **Skip this version**, and **Remind me later** when a newer stable release exists, including skipped or deferred releases. Reminders allow 1–30 days (default 3); older settings are clamped to this limit. **Update now** downloads and verifies the update, which installs on exit. **Restart and update** applies it and reopens the app. A scheduled update can be cancelled in Settings. Skipping or postponing the same version also cancels its scheduled installation.
+
+The updater supports Windows x64 and Linux x64 and requires a writable application folder. It uses the Windows GUI/CLI executables or the Linux archive attached to the GitHub release, verifies GitHub's SHA-256 asset digests, and updates a companion CLI only when already installed beside the GUI. Settings are preserved. Private repositories cannot be checked anonymously; unavailable or unverifiable assets can be downloaded manually through the release link. Installation errors are shown on the next launch.
+
 ## CLI
 
 Builds include a separate console executable, `GimpPaletteConverter-cli.exe` on Windows and `GimpPaletteConverter-cli` on Linux. Pass a palette path to print its color count and enter columns, swatch size and output path interactively. Press Enter to accept a suggested value; swatch size defaults to 1 pixel.
 
+After installation, run `GimpPaletteConverter-cli` from any folder. Development installations use `GimpPaletteConverter-cli-dev` on both platforms. Portable executables can still be run by their full or relative path.
+
 ```powershell
-./GimpPaletteConverter-cli.exe "C:/Palettes/example.gpl"
-./GimpPaletteConverter-cli.exe "C:/Palettes/example.gpl" --columns 8 --swatch-size 1 --output "palette.png"
+GimpPaletteConverter-cli "C:/Palettes/example.gpl"
+GimpPaletteConverter-cli "C:/Palettes/example.gpl" --columns 8 --swatch-size 1 --output "palette.png"
 ```
 
 ```bash
-./GimpPaletteConverter-cli ~/palettes/example.gpl
-./GimpPaletteConverter-cli ~/palettes/example.gpl -c 8 -s 1 -o palette.png
+GimpPaletteConverter-cli ~/palettes/example.gpl
+GimpPaletteConverter-cli ~/palettes/example.gpl -c 8 -s 1 -o palette.png
 ```
 
 Specify both numeric options to skip prompts. Output defaults to a PNG beside the input palette. Existing files require confirmation in interactive mode or `--force` without prompts. Use `--help` for all options. Passing a palette to the regular application continues to open its graphical preview. The CLI works without a graphical desktop.
 
 ## Build
 
-Install the current stable [Rust toolchain](https://rustup.rs/) and download or clone this repository. Run commands from the project folder.
+Install the current stable [Rust toolchain](https://rustup.rs/) and download or clone this repository. Run commands from the project folder. Omit the release flag for development builds, or add `-IncludeSource` (Windows) / `--include-source` (Linux) to package the source files alongside the executables.
 
 ### Windows
 
@@ -46,7 +61,23 @@ cargo test --locked
 ./build.ps1 -Release
 ```
 
-Output: `dist/release/GimpPaletteConverter.exe` and `GimpPaletteConverter-cli.exe`.
+Output: the portable GUI and CLI in `dist/release/windows/`.
+
+To also create the Windows installer, install [Inno Setup](https://jrsoftware.org/isinfo.php), then run:
+
+```powershell
+./build.ps1 -Release -Installer
+```
+
+The setup EXE is placed beside the portable executables. Omit `-Release` for a development installer, or add `-IncludeSource` to include a source archive. Inno Setup is found through `PATH` or its usual installation folders; use `-InnoSetupCompiler "C:/path/to/ISCC.exe"` for a custom location. Builds without `-Installer` do not require Inno Setup.
+
+To package existing release executables without compiling Rust again:
+
+```powershell
+./installer/build-installer.ps1 -BinaryDirectory ./dist/release/windows
+```
+
+GitHub Actions also packages a Windows installer alongside the portable executables. For each stable GitHub release, attach the setup EXE and both portable EXEs; the in-app updater continues to use the portable executables to update either installation in place. The version shown under Installed apps is refreshed by running a newer installer.
 
 ### Linux
 
@@ -58,4 +89,4 @@ cargo test --locked
 bash build.sh --release
 ```
 
-Output: `dist/release/GimpPaletteConverter` and `GimpPaletteConverter-cli`.
+Output: `dist/release/linux/GimpPaletteConverter-linux-x86_64.tar.gz`, containing the GUI, CLI and `install.sh`. The unpacked files are also kept in `dist/release/linux/`. Development builds use a `windows/` or `linux/` subfolder inside their build folder.
