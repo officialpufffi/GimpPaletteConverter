@@ -1,14 +1,78 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
+mod image_palette;
 mod palette;
 mod settings;
 mod updater;
+mod wheel;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
-use palette::{Entry, Palette};
-use std::{io::Cursor, path::PathBuf};
+use palette::{ColorOrder, Entry, Palette};
+use std::{io::Cursor, path::PathBuf, sync::mpsc, time::Duration};
 
 const ACCENT: Color32 = Color32::from_rgb(113, 173, 255);
+const CONTROL_HEIGHT: f32 = 32.0;
+
+fn control_switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let text_color = if ui.is_enabled() {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.into(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        text_color,
+    );
+    let (rect, mut response) = ui.allocate_exact_size(
+        Vec2::new(40.0 + galley.size().x, CONTROL_HEIGHT),
+        Sense::click(),
+    );
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
+    });
+    let track = Rect::from_center_size(
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        Vec2::new(32.0, 18.0),
+    );
+    let fill = if *value {
+        Color32::from_rgb(55, 121, 205)
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    ui.painter().rect_filled(track, 9, fill);
+    let position = ui.ctx().animate_bool(response.id, *value);
+    ui.painter().circle_filled(
+        Pos2::new(track.left() + 9.0 + position * 14.0, track.center().y),
+        6.0,
+        Color32::WHITE,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            6,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+struct LoadedImage {
+    source: Option<PathBuf>,
+    name: String,
+    colors: image_palette::ImageColors,
+}
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -62,6 +126,18 @@ struct PaletteApp {
     entries: Vec<Entry>,
     skipped: usize,
     search: String,
+    image_mode: bool,
+    image_colors: Option<image_palette::ImageColors>,
+    maximum_colors: usize,
+    pending_image: Option<mpsc::Receiver<Result<LoadedImage, String>>>,
+    source_name: String,
+    default_columns: usize,
+    auto_columns: bool,
+    original_colors: Vec<[u8; 3]>,
+    color_order: ColorOrder,
+    reverse_order: bool,
+    clipboard: clipboard::Clipboard,
+    paste_shortcut: clipboard::PasteShortcut,
 }
 
 impl PaletteApp {
@@ -72,36 +148,287 @@ impl PaletteApp {
             source: None,
             columns: 8,
             size: 1,
-            status: "Drop a GIMP palette to get started.".into(),
+            status: "Open or drop a GIMP palette or image to get started.".into(),
             error: false,
             library: false,
             entries: Vec::new(),
             skipped: 0,
             search: String::new(),
+            image_mode: false,
+            image_colors: None,
+            maximum_colors: image_palette::DEFAULT_COLORS,
+            pending_image: None,
+            source_name: String::new(),
+            default_columns: 8,
+            auto_columns: false,
+            original_colors: Vec::new(),
+            color_order: ColorOrder::Original,
+            reverse_order: false,
+            clipboard: clipboard::Clipboard::default(),
+            paste_shortcut: clipboard::PasteShortcut::default(),
         }
     }
 }
 
 impl PaletteApp {
     fn load(&mut self, path: PathBuf) {
+        if self.pending_image.is_some() {
+            return;
+        }
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gpl"))
+        {
+            let name = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let input = path.clone();
+            self.start_image(Some(path), name, move || {
+                image_palette::ImageColors::read(&input)
+            });
+            return;
+        }
         match Palette::read(&path) {
             Ok(palette) => {
-                self.columns = if palette.columns > 0 {
-                    palette.columns.clamp(1, palette.max_columns())
-                } else {
-                    (palette.colors.len() as f64).sqrt().ceil() as usize
-                };
-                self.columns = self.columns.clamp(1, palette.max_columns());
-                self.palette = Some(palette);
-                self.source = Some(path);
-                self.library = false;
-                self.error = false;
-                self.status = "Ready to export. Empty cells will be transparent.".into();
+                self.use_palette(palette, Some(path));
             }
             Err(error) => {
                 self.status = error;
                 self.error = true;
             }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending_image = None;
+        self.image_mode = false;
+        self.image_colors = None;
+        self.palette = None;
+        self.source = None;
+        self.source_name.clear();
+        self.original_colors.clear();
+        self.default_columns = 8;
+        self.columns = 8;
+        self.library = false;
+        self.error = false;
+        self.status = "Open, drop or paste a GIMP palette or image.".into();
+    }
+
+    fn use_palette(&mut self, palette: Palette, source: Option<PathBuf>) {
+        self.clear();
+        self.source_name = palette.name.clone();
+        self.original_colors = palette.colors.clone();
+        self.default_columns = if palette.columns > 0 {
+            palette.columns
+        } else {
+            (palette.colors.len() as f64).sqrt().ceil() as usize
+        }
+        .clamp(1, palette.max_columns());
+        self.columns = self.default_columns;
+        self.palette = Some(palette);
+        self.apply_color_order();
+
+        self.source = source;
+        self.preferences.open = false;
+        self.status = "Ready to export. Empty cells will be transparent.".into();
+    }
+
+    fn start_image(
+        &mut self,
+        source: Option<PathBuf>,
+        name: String,
+        read: impl FnOnce() -> Result<image_palette::ImageColors, String> + Send + 'static,
+    ) {
+        self.clear();
+        self.image_mode = true;
+        self.preferences.open = false;
+        self.status = "Reading image colors…".into();
+        let (sender, receiver) = mpsc::channel();
+        self.pending_image = Some(receiver);
+        std::thread::spawn(move || {
+            let result = read().map(|colors| LoadedImage {
+                source,
+                name,
+                colors,
+            });
+            let _ = sender.send(result);
+        });
+    }
+
+    fn reset_columns(&mut self) {
+        self.columns = self.palette.as_ref().map_or(8, |palette| {
+            self.default_columns.clamp(1, palette.max_columns())
+        });
+        self.apply_color_order();
+    }
+
+    fn apply_color_order(&mut self) {
+        if self.color_order == ColorOrder::ColorWheel {
+            self.size = 1;
+        }
+        if let Some(palette) = &mut self.palette {
+            palette.columns = self.columns;
+            palette.apply_order(&self.original_colors, self.color_order, self.reverse_order);
+        }
+    }
+
+    fn valid_export(&self) -> bool {
+        self.palette.as_ref().is_some_and(|palette| {
+            self.image_mode || palette.dimensions(self.columns, self.size).is_ok()
+        })
+    }
+
+    fn columns_ui(&mut self, ui: &mut egui::Ui, height: f32) {
+        ui.label("Columns");
+        let maximum = self.palette.as_ref().map_or(256, Palette::max_columns);
+        if ui
+            .add_sized(
+                [56.0, height],
+                egui::DragValue::new(&mut self.columns)
+                    .range(1..=maximum)
+                    .speed(0.2),
+            )
+            .changed()
+        {
+            self.apply_color_order();
+        }
+
+        if ui
+            .add_enabled(
+                self.palette.is_some(),
+                egui::Button::new("Reset").min_size(Vec2::new(64.0, height)),
+            )
+            .on_hover_text("Reset columns to the source default")
+            .clicked()
+        {
+            self.reset_columns();
+        }
+        if control_switch(ui, &mut self.auto_columns, "Auto reset")
+            .on_hover_text("Reset columns automatically when the palette color count changes")
+            .changed()
+            && self.auto_columns
+        {
+            self.reset_columns();
+        }
+    }
+
+    fn paste(&mut self, text: Option<&str>) {
+        if self.pending_image.is_some() {
+            return;
+        }
+        match self.clipboard.read(text) {
+            Ok(clipboard::Content::Palette(palette)) => self.use_palette(palette, None),
+            Ok(clipboard::Content::File(path)) => self.load(path),
+            Ok(clipboard::Content::Image {
+                width,
+                height,
+                pixels,
+            }) => {
+                self.start_image(None, "Clipboard image".into(), move || {
+                    image_palette::ImageColors::from_rgba(width, height, &pixels)
+                });
+            }
+            Err(error) => {
+                self.status = error;
+                self.error = true;
+            }
+        }
+    }
+
+    fn copy_to_clipboard(&mut self) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        let result = if self.image_mode {
+            self.clipboard.copy_palette(palette, self.columns)
+        } else {
+            self.clipboard.copy_image(palette, self.columns, self.size)
+        };
+        match result {
+            Ok(()) => {
+                self.status = if self.image_mode {
+                    "Copied GIMP palette text to clipboard."
+                } else {
+                    "Copied PNG image to clipboard."
+                }
+                .into();
+                self.error = false;
+            }
+            Err(error) => {
+                self.status = error;
+                self.error = true;
+            }
+        }
+    }
+
+    fn rebuild_image_palette(&mut self) {
+        let Some(colors) = &self.image_colors else {
+            return;
+        };
+        match colors.palette(&self.source_name, self.maximum_colors) {
+            Ok(palette) => {
+                self.original_colors = palette.colors.clone();
+                self.default_columns = palette.columns.clamp(1, palette.max_columns());
+                self.columns = if self.auto_columns {
+                    self.default_columns
+                } else {
+                    self.columns.clamp(1, palette.max_columns())
+                };
+                self.status = format!(
+                    "{} colors · Ready to save a GIMP palette.",
+                    palette.colors.len()
+                );
+                self.palette = Some(palette);
+                self.apply_color_order();
+
+                self.error = false;
+            }
+            Err(error) => {
+                self.status = error;
+                self.error = true;
+            }
+        }
+    }
+
+    fn poll_image(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.pending_image else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Image loading stopped unexpectedly.".into())
+            }
+        };
+        self.pending_image = None;
+        match result {
+            Ok(image) => {
+                self.source = image.source;
+                self.source_name = image.name;
+                self.image_colors = Some(image.colors);
+                self.rebuild_image_palette();
+                self.reset_columns();
+            }
+            Err(error) => {
+                self.status = error;
+                self.error = true;
+            }
+        }
+    }
+
+    fn browse_image(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+            .pick_file()
+        {
+            self.load(path);
         }
     }
 
@@ -125,34 +452,69 @@ impl PaletteApp {
     }
 
     fn save(&mut self) {
-        let (Some(palette), Some(source)) = (&self.palette, &self.source) else {
+        let Some(palette) = &self.palette else {
             return;
         };
+        let extension = if self.image_mode { "gpl" } else { "png" };
+        let source = self
+            .source
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&self.source_name));
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Save palette as PNG")
-            .add_filter("PNG image", &["png"])
+            .set_title(if self.image_mode {
+                "Save GIMP palette"
+            } else {
+                "Save palette as PNG"
+            })
+            .add_filter(
+                if self.image_mode {
+                    "GIMP palette"
+                } else {
+                    "PNG image"
+                },
+                &[extension],
+            )
             .set_file_name(
                 source
-                    .with_extension("png")
+                    .with_extension(extension)
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy(),
             );
-        if let Some(parent) = source.parent() {
+        if let Some(parent) = self.source.as_ref().and_then(|path| path.parent()) {
             dialog = dialog.set_directory(parent);
         }
         let Some(mut path) = dialog.save_file() else {
             return;
         };
         if path.extension().is_none() {
-            path.set_extension("png");
+            path.set_extension(extension);
         }
-        if path == *source {
-            self.status = "Choose a different file so your original palette is preserved.".into();
+        if !path
+            .extension()
+            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        {
+            self.status = format!("The output filename must have a .{extension} extension.");
             self.error = true;
             return;
         }
-        match palette.save(&path, self.columns, self.size) {
+        if self.source.as_ref().is_some_and(|source| {
+            path == *source
+                || std::fs::canonicalize(&path)
+                    .ok()
+                    .zip(std::fs::canonicalize(source).ok())
+                    .is_some_and(|(output, input)| output == input)
+        }) {
+            self.status = "Choose a different file so your original is preserved.".into();
+            self.error = true;
+            return;
+        }
+        let result = if self.image_mode {
+            palette.save_gpl(&path, self.columns)
+        } else {
+            palette.save(&path, self.columns, self.size)
+        };
+        match result {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
                 self.error = false;
@@ -269,72 +631,154 @@ impl PaletteApp {
         }
     }
 
-    fn main_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Your GIMP colors, ready for anything.")
-                .color(ui.visuals().weak_text_color())
-                .size(15.0),
-        );
-        ui.add_space(16.0);
+    fn clipboard_actions_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Open palette…").clicked() {
-                self.open_library();
+            if ui
+                .add_enabled(
+                    self.pending_image.is_none(),
+                    egui::Button::new("Paste from clipboard")
+                        .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
+                )
+                .on_hover_text("Paste an image, file or GPL text (Ctrl+V)")
+                .clicked()
+            {
+                self.paste(None);
             }
-            ui.add_space(6.0);
-            ui.label("Columns");
-            let max_columns = self.palette.as_ref().map_or(256, Palette::max_columns);
-            ui.add(
-                egui::DragValue::new(&mut self.columns)
-                    .range(1..=max_columns)
-                    .speed(0.2),
-            );
-            ui.label("Swatch size");
-            ui.add(
-                egui::DragValue::new(&mut self.size)
-                    .range(1..=256)
-                    .speed(0.2)
-                    .suffix(" px"),
-            );
-            let valid = self
-                .palette
-                .as_ref()
-                .is_some_and(|p| p.dimensions(self.columns, self.size).is_ok());
+            let valid = self.valid_export();
             if ui
                 .add_enabled(
                     valid,
-                    egui::Button::new(RichText::new("Save PNG…").color(if valid {
-                        Color32::WHITE
-                    } else {
-                        ui.visuals().weak_text_color()
-                    }))
-                    .fill(Color32::from_rgb(44, 91, 158)),
+                    egui::Button::new("Copy to clipboard").min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                 )
+                .on_hover_text(if self.image_mode {
+                    "Copy the GIMP palette as GPL text"
+                } else {
+                    "Copy the exported PNG image"
+                })
                 .clicked()
             {
-                self.save();
+                self.copy_to_clipboard();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        self.palette.is_some() || self.pending_image.is_some(),
+                        egui::Button::new("Clear").min_size(Vec2::new(72.0, CONTROL_HEIGHT)),
+                    )
+                    .clicked()
+                {
+                    self.clear();
+                }
+            });
         });
+    }
+
+    fn main_ui(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
+        ui.spacing_mut().button_padding = Vec2::new(12.0, 6.0);
+        ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+        let button_height = CONTROL_HEIGHT;
+        let controls_height = button_height * 3.0 + ui.spacing().item_spacing.y * 2.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(144.0, controls_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.add_enabled_ui(self.pending_image.is_none(), |ui| {
+                    if ui.add_sized([144.0, button_height], egui::Button::new("Open palette…")).clicked() {
+                        self.open_library();
+                    }
+                    if ui.add_sized([144.0, button_height], egui::Button::new("Open image…")).clicked() {
+                        self.browse_image();
+                    }
+                });
+                let valid = self.valid_export();
+                if ui.add_enabled_ui(valid, |ui| ui.add_sized([144.0, button_height], egui::Button::new(RichText::new(if self.image_mode { "Save GPL…" } else { "Save PNG…" }).color(Color32::WHITE)).fill(Color32::from_rgb(44, 91, 158)))).inner.clicked() {
+                    self.save();
+                }
+            });
+            ui.add_space(12.0);
+            let (separator, _) = ui.allocate_exact_size(Vec2::new(1.0, controls_height), Sense::hover());
+            ui.painter().line_segment([separator.center_top(), separator.center_bottom()], ui.visuals().widgets.noninteractive.bg_stroke);
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    self.columns_ui(ui, button_height);
+                });
+                ui.horizontal(|ui| {
+                    if self.image_mode {
+                        ui.label("Max colors");
+                        if ui.add_sized([64.0, button_height], egui::DragValue::new(&mut self.maximum_colors).range(1..=image_palette::MAX_COLORS).speed(1.0)).changed() {
+                            self.rebuild_image_palette();
+                        }
+                    } else if self.color_order == ColorOrder::ColorWheel {
+                        ui.set_min_height(button_height);
+                        ui.label("1 px per color");
+                    } else {
+                        ui.label("Swatch size");
+                        ui.add_sized([64.0, button_height], egui::DragValue::new(&mut self.size).range(1..=256).speed(0.2).suffix(" px"));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Sort");
+                    let previous = (self.color_order, self.reverse_order);
+                    ui.add_enabled_ui(self.palette.is_some(), |ui| {
+                        egui::ComboBox::from_id_salt("color_order").width(150.0).selected_text(self.color_order.label()).show_ui(ui, |ui| {
+                            for order in [ColorOrder::Original, ColorOrder::ColorCode, ColorOrder::ColorGroups, ColorOrder::ColorWheel] {
+                                ui.selectable_value(&mut self.color_order, order, order.label());
+                            }
+                        }).response.on_hover_text("Color wheel: pale colors near the center, hue arranged around the rectangular grid");
+                        control_switch(ui, &mut self.reverse_order, "Reverse").on_hover_text("Reverse the selected order without changing any RGB values");
+                    });
+                    if previous != (self.color_order, self.reverse_order) { self.apply_color_order(); }
+                });
+            });
+        });
+        ui.add_space(8.0);
+        if self.image_mode {
+            ui.label(
+                RichText::new(
+                    "Up to 2048 colors. Fully transparent pixels are skipped; GPL stores RGB only.",
+                )
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+        }
         ui.add_space(6.0);
         if let Some(palette) = &self.palette {
             let rows = palette.colors.len().div_ceil(self.columns);
             ui.label(
-                RichText::new(format!(
-                    "{}  ·  {} colors  ·  {} × {} px",
-                    palette.name,
-                    palette.colors.len(),
-                    self.columns * self.size,
-                    rows * self.size
-                ))
+                RichText::new(if let Some(image) = &self.image_colors {
+                    format!(
+                        "{}  ·  {} total colors / {} palette colors  ·  {} × {} px",
+                        palette.name,
+                        image.total_colors,
+                        palette.colors.len(),
+                        image.width,
+                        image.height
+                    )
+                } else {
+                    format!(
+                        "{}  ·  {} colors  ·  {} × {} px",
+                        palette.name,
+                        palette.colors.len(),
+                        self.columns * self.size,
+                        rows * self.size
+                    )
+                })
                 .color(ui.visuals().weak_text_color()),
             );
-            if let Err(error) = palette.dimensions(self.columns, self.size) {
+            if let Err(error) =
+                palette.dimensions(self.columns, if self.image_mode { 1 } else { self.size })
+            {
                 ui.colored_label(Color32::from_rgb(255, 160, 150), error);
             }
         } else {
-            ui.label(RichText::new("No palette selected").color(ui.visuals().weak_text_color()));
+            ui.label(RichText::new("No file selected").color(ui.visuals().weak_text_color()));
         }
         ui.add_space(8.0);
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+        let canvas_size = Vec2::new(
+            ui.available_width(),
+            (ui.available_height() - button_height - ui.spacing().item_spacing.y).max(0.0),
+        );
+        let (rect, response) = ui.allocate_exact_size(canvas_size, Sense::click());
         ui.painter()
             .rect_filled(rect, 10, ui.visuals().extreme_bg_color);
         if let Some(palette) = &self.palette {
@@ -367,26 +811,78 @@ impl PaletteApp {
             ui.painter().text(
                 rect.center() - Vec2::new(0.0, 15.0),
                 Align2::CENTER_CENTER,
-                "Drop a .gpl palette here",
+                if self.pending_image.is_some() {
+                    "Reading image colors…"
+                } else {
+                    "Drop a .gpl palette or image here"
+                },
                 FontId::proportional(21.0),
                 ui.visuals().text_color(),
             );
             ui.painter().text(
                 rect.center() + Vec2::new(0.0, 20.0),
                 Align2::CENTER_CENTER,
-                "or click to browse your palettes",
+                "PNG, JPEG, BMP or WebP · Ctrl+V to paste",
                 FontId::proportional(14.0),
                 ui.visuals().weak_text_color(),
             );
-            if response.clicked() {
-                self.open_library();
+            if response.clicked() && self.pending_image.is_none() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Open palette or image")
+                    .add_filter(
+                        "Palettes and images",
+                        &["gpl", "png", "jpg", "jpeg", "bmp", "webp"],
+                    )
+                    .pick_file()
+                {
+                    self.load(path);
+                }
             }
         }
+        self.clipboard_actions_ui(ui);
     }
 }
 
 impl eframe::App for PaletteApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let editing = ctx
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if self.preferences.open || editing || !input.focused {
+            self.paste_shortcut.reset();
+            return;
+        }
+        let text = input.events.iter().find_map(|event| {
+            if let egui::Event::Paste(text) = event {
+                Some(text.clone())
+            } else {
+                None
+            }
+        });
+        let released_v = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    pressed: false,
+                    ..
+                }
+            )
+        });
+        let time = input.time.unwrap_or_else(|| ctx.input(|state| state.time));
+        if self
+            .paste_shortcut
+            .request(input.modifiers.command, released_v, text.is_some(), time)
+        {
+            self.paste(text.as_deref());
+            input
+                .events
+                .retain(|event| !matches!(event, egui::Event::Paste(_)));
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_image(ctx);
         self.preferences.tick(ctx);
         if self.preferences.open && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.preferences.open = false;
@@ -481,13 +977,14 @@ impl eframe::App for PaletteApp {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Drop to open palette",
+                "Drop to open palette or image",
                 FontId::proportional(26.0),
                 Color32::WHITE,
             );
         }
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.clipboard.close();
         self.preferences.install_pending();
     }
 }

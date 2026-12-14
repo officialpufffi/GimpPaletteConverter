@@ -11,6 +11,52 @@ pub struct Palette {
     pub colors: Vec<[u8; 3]>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorOrder {
+    #[default]
+    Original,
+    ColorCode,
+    ColorGroups,
+    ColorWheel,
+}
+
+impl ColorOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original order",
+            Self::ColorCode => "Color code (HEX)",
+            Self::ColorGroups => "Color groups",
+            Self::ColorWheel => "Color wheel",
+        }
+    }
+}
+
+fn color_group_key(color: &[u8; 3]) -> (u8, u32, u32, [u8; 3]) {
+    let [r, g, b] = color.map(i32::from);
+    let high = r.max(g).max(b);
+    let low = r.min(g).min(b);
+    let difference = high - low;
+    let lightness = (299 * r + 587 * g + 114 * b) as u32;
+    if difference <= 8 || difference * 100 <= high * 12 {
+        return (0, lightness, difference as u32, *color);
+    }
+    let hue = if high == r {
+        60 * (g - b) / difference
+    } else if high == g {
+        120 + 60 * (b - r) / difference
+    } else {
+        240 + 60 * (r - g) / difference
+    }
+    .rem_euclid(360);
+    let family = ((hue + 15) % 360 / 30 + 1) as u8;
+    (
+        family,
+        lightness,
+        (255 - difference * 255 / high) as u32,
+        *color,
+    )
+}
+
 impl Palette {
     pub fn read(path: &Path) -> Result<Self, String> {
         let content =
@@ -73,6 +119,51 @@ impl Palette {
         self.colors.len().clamp(1, 256)
     }
 
+    pub fn save_gpl(&self, path: &Path, columns: usize) -> Result<(), String> {
+        let content = self.to_gpl(columns)?;
+        fs::write(path, content).map_err(|error| format!("Could not save palette: {error}"))
+    }
+
+    pub fn to_gpl(&self, columns: usize) -> Result<String, String> {
+        if self.colors.is_empty() || self.colors.len() > 65_536 {
+            return Err("A GIMP palette must contain between 1 and 65,536 colors.".into());
+        }
+        if columns == 0 || columns > self.max_columns() {
+            return Err(format!(
+                "Columns must be between 1 and {}.",
+                self.max_columns()
+            ));
+        }
+        let name = self.name.replace(['\r', '\n'], " ");
+        let mut content = format!("GIMP Palette\nName: {name}\nColumns: {columns}\n#\n");
+        for (index, [r, g, b]) in self.colors.iter().enumerate() {
+            use std::fmt::Write as _;
+            writeln!(content, "{r:3} {g:3} {b:3}\tColor {}", index + 1)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(content)
+    }
+
+    pub fn apply_order(&mut self, original: &[[u8; 3]], order: ColorOrder, reverse: bool) {
+        self.colors = original.to_vec();
+        match order {
+            ColorOrder::Original => {}
+            ColorOrder::ColorCode => self.colors.sort_unstable(),
+            ColorOrder::ColorGroups => self.colors.sort_by_key(color_group_key),
+            ColorOrder::ColorWheel => {
+                self.colors = crate::wheel::arrange(
+                    original,
+                    self.columns.clamp(1, self.max_columns()),
+                    reverse,
+                );
+                return;
+            }
+        }
+        if reverse {
+            self.colors.reverse();
+        }
+    }
+
     pub fn dimensions(&self, columns: usize, size: usize) -> Result<(usize, usize), String> {
         if !(1..=256).contains(&columns) || !(1..=256).contains(&size) {
             return Err("Columns and swatch size must be between 1 and 256.".into());
@@ -106,24 +197,26 @@ impl Palette {
 
     pub fn save(&self, path: &Path, columns: usize, size: usize) -> Result<(), String> {
         let (width, height, pixels) = self.rgba(columns, size)?;
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-            writer
-                .write_image_data(&pixels)
-                .map_err(|e| e.to_string())?;
-            writer.finish().map_err(|e| e.to_string())?;
-        }
-        let file = fs::File::create(path).map_err(|e| format!("Could not save PNG: {e}"))?;
-        let mut writer = BufWriter::new(file);
-        writer
-            .write_all(&bytes)
-            .and_then(|_| writer.flush())
-            .map_err(|e| format!("Could not save PNG: {e}"))
+        save_rgba(path, width, height, &pixels)
     }
+}
+
+pub fn save_rgba(path: &Path, width: usize, height: usize, pixels: &[u8]) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width as u32, height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(pixels).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    let file = fs::File::create(path).map_err(|e| format!("Could not save PNG: {e}"))?;
+    let mut writer = BufWriter::new(file);
+    writer
+        .write_all(&bytes)
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("Could not save PNG: {e}"))
 }
 
 pub struct Entry {
@@ -284,6 +377,122 @@ mod tests {
         assert_eq!(palette.dimensions(3, 1).unwrap(), (3, 1));
         assert_eq!(palette.max_columns(), 3);
         assert!(palette.dimensions(4, 1).is_err());
+    }
+
+    #[test]
+    fn exports_gpl_without_changing_colors_or_allowing_header_injection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("export.gpl");
+        let mut palette = Palette::parse(SAMPLE, "test").unwrap();
+        palette.name = "Image\nColumns: 256\rName: injected".into();
+        palette.save_gpl(&path, 2).unwrap();
+        let loaded = Palette::read(&path).unwrap();
+        assert_eq!(loaded.colors, palette.colors);
+        assert_eq!(loaded.columns, 2);
+        assert_eq!(loaded.name, "Image Columns: 256 Name: injected");
+        assert!(palette.save_gpl(&path, 0).is_err());
+        assert!(palette.save_gpl(&path, 4).is_err());
+    }
+
+    #[test]
+    fn sorts_hex_codes_and_restores_original_order_including_duplicates() {
+        let original = vec![[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 0, 0]];
+        let mut palette = Palette {
+            name: "Sort".into(),
+            columns: 2,
+            colors: original.clone(),
+        };
+        palette.apply_order(&original, ColorOrder::ColorCode, false);
+        assert_eq!(
+            palette.colors,
+            [[0, 0, 255], [0, 255, 0], [255, 0, 0], [255, 0, 0]]
+        );
+        let sorted = Palette::parse(&palette.to_gpl(2).unwrap(), "Test").unwrap();
+        assert_eq!(sorted.colors, palette.colors);
+        palette.apply_order(&original, ColorOrder::Original, false);
+        assert_eq!(palette.colors, original);
+    }
+
+    #[test]
+    fn groups_neutrals_black_to_white_and_hues_dark_to_light() {
+        let original = vec![
+            [0, 0, 255],
+            [255, 255, 255],
+            [255, 0, 0],
+            [0, 64, 0],
+            [0, 0, 0],
+            [0, 255, 0],
+            [64, 0, 0],
+            [128, 128, 128],
+            [0, 0, 64],
+        ];
+        let mut palette = Palette {
+            name: "Groups".into(),
+            columns: 3,
+            colors: original.clone(),
+        };
+        palette.apply_order(&original, ColorOrder::ColorGroups, false);
+        assert_eq!(
+            palette.colors,
+            [
+                [0, 0, 0],
+                [128, 128, 128],
+                [255, 255, 255],
+                [64, 0, 0],
+                [255, 0, 0],
+                [0, 64, 0],
+                [0, 255, 0],
+                [0, 0, 64],
+                [0, 0, 255]
+            ]
+        );
+        palette.apply_order(&original, ColorOrder::Original, false);
+        assert_eq!(palette.colors, original);
+    }
+
+    #[test]
+    fn exports_the_square_wheel_with_one_pixel_per_color() {
+        let original = vec![
+            [255, 0, 0],
+            [255, 128, 0],
+            [255, 255, 0],
+            [0, 255, 0],
+            [0, 255, 255],
+            [0, 0, 255],
+            [255, 0, 255],
+            [255, 0, 128],
+            [255, 255, 255],
+        ];
+        let mut palette = Palette {
+            name: "Pixel wheel".into(),
+            columns: 3,
+            colors: original.clone(),
+        };
+        palette.apply_order(&original, ColorOrder::ColorWheel, false);
+        let (width, height, rgba) = palette.rgba(3, 1).unwrap();
+        assert_eq!((width, height), (3, 3));
+        assert_eq!(&rgba[16..20], &[255, 255, 255, 255]);
+        let mut actual: Vec<_> = rgba
+            .chunks_exact(4)
+            .map(|pixel| {
+                assert_eq!(pixel[3], 255);
+                [pixel[0], pixel[1], pixel[2]]
+            })
+            .collect();
+        actual.sort();
+        let mut expected = original.clone();
+        expected.sort();
+        assert_eq!(actual, expected);
+        let reloaded = Palette::parse(&palette.to_gpl(3).unwrap(), "Test").unwrap();
+        assert_eq!(reloaded.colors, palette.colors);
+        palette.columns = 2;
+        palette.apply_order(&original, ColorOrder::ColorWheel, false);
+        let (width, height, rgba) = palette.rgba(2, 1).unwrap();
+        assert_eq!((width, height), (2, 5));
+        assert_eq!(
+            rgba.chunks_exact(4).filter(|pixel| pixel[3] == 255).count(),
+            9
+        );
     }
 
     #[test]

@@ -1,7 +1,9 @@
+mod image_palette;
 #[allow(dead_code)]
 mod palette;
+mod wheel;
 
-use palette::Palette;
+use palette::{ColorOrder, Palette};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
@@ -11,15 +13,19 @@ use std::{
 
 const HELP: &str = "GimpPaletteConverter CLI
 
-Usage: GimpPaletteConverter-cli <palette.gpl> [OPTIONS]
+Usage: GimpPaletteConverter-cli <palette.gpl|image> [OPTIONS]
 
 The palette name and color count are printed before conversion.
-Missing columns or swatch size are requested interactively.
+Palettes become PNG images; PNG, JPEG, BMP and WebP images become GIMP palettes.
+Missing conversion options are requested interactively.
 
 Options:
   -c, --columns <NUMBER>       Columns, up to the number of colors (maximum 256)
-  -s, --swatch-size <PIXELS>   Swatch size, 1 to 256 pixels (default: 1)
-  -o, --output <FILE.png>     Output file (default: beside the source palette)
+  -s, --swatch-size <PIXELS>   PNG swatch size, 1 to 256 pixels (default: 1)
+  -m, --max-colors <NUMBER>   Image color limit, 1 to 2048 (default: 256)
+      --sort <ORDER>         original, hex, color or wheel (default: original)
+      --reverse              Reverse the color order without changing RGB values
+  -o, --output <FILE>         Output PNG or GPL (default: beside the source)
   -f, --force                 Overwrite an existing output file
   -h, --help                  Show this help
   -V, --version               Show the application version
@@ -27,6 +33,7 @@ Options:
 Examples:
   GimpPaletteConverter-cli palette.gpl
   GimpPaletteConverter-cli palette.gpl -c 8 -s 1 -o palette.png
+  GimpPaletteConverter-cli image.png -m 256 -c 16 -o image.gpl
 ";
 
 #[derive(Debug, Default)]
@@ -36,6 +43,9 @@ struct Options {
     size: Option<usize>,
     output: Option<PathBuf>,
     force: bool,
+    maximum_colors: Option<usize>,
+    color_order: ColorOrder,
+    reverse_order: bool,
 }
 
 #[derive(Debug)]
@@ -81,7 +91,14 @@ fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
                     options.force = true;
                     continue;
                 }
-                Some("-c" | "--columns" | "-s" | "--swatch-size" | "-o" | "--output") => {
+                Some("--reverse") => {
+                    options.reverse_order = true;
+                    continue;
+                }
+                Some(
+                    "-c" | "--columns" | "-s" | "--swatch-size" | "-m" | "--max-colors" | "-o"
+                    | "--output" | "--sort",
+                ) => {
                     let value = args.next().ok_or_else(|| {
                         format!("{} requires a value.", argument.to_string_lossy())
                     })?;
@@ -91,6 +108,22 @@ fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
                         }
                         Some("-s" | "--swatch-size") => {
                             options.size = Some(parse_number(&value, "Swatch size")?)
+                        }
+                        Some("-m" | "--max-colors") => {
+                            options.maximum_colors = Some(parse_number(&value, "Maximum colors")?)
+                        }
+                        Some("--sort") => {
+                            options.color_order = match value.to_str() {
+                                Some("original") => ColorOrder::Original,
+                                Some("hex") => ColorOrder::ColorCode,
+                                Some("color") => ColorOrder::ColorGroups,
+                                Some("wheel") => ColorOrder::ColorWheel,
+                                _ => {
+                                    return Err(
+                                        "Sort must be original, hex, color or wheel.".into()
+                                    );
+                                }
+                            };
                         }
                         _ => options.output = Some(PathBuf::from(value)),
                     }
@@ -103,10 +136,10 @@ fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             }
         }
         if source.replace(PathBuf::from(argument)).is_some() {
-            return Err("Choose one palette file per conversion.".into());
+            return Err("Choose one source file per conversion.".into());
         }
     }
-    options.source = source.ok_or("A palette path is required. Use --help for usage.")?;
+    options.source = source.ok_or("A palette or image path is required. Use --help for usage.")?;
     Ok(Command::Convert(options))
 }
 
@@ -128,9 +161,7 @@ fn line(input: &mut impl BufRead, output: &mut impl Write, prompt: &str) -> Resu
         .map_err(|error| error.to_string())?
         == 0
     {
-        return Err(
-            "Input ended. Supply --columns and --swatch-size to run without prompts.".into(),
-        );
+        return Err("Input ended. Supply all conversion options to run without prompts.".into());
     }
     Ok(answer.trim().to_owned())
 }
@@ -178,7 +209,17 @@ fn run(
         }
         Command::Convert(options) => options,
     };
-    let palette = Palette::read(&options.source)?;
+    if !options
+        .source
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gpl"))
+    {
+        return run_image(options, input, output);
+    }
+    if options.maximum_colors.is_some() {
+        return Err("--max-colors is only available for image-to-palette conversion.".into());
+    }
+    let mut palette = Palette::read(&options.source)?;
     writeln!(
         output,
         "Palette: {}\nColors: {}",
@@ -186,7 +227,8 @@ fn run(
         palette.colors.len()
     )
     .map_err(|error| error.to_string())?;
-    let interactive = options.columns.is_none() || options.size.is_none();
+    let interactive = options.columns.is_none()
+        || (options.size.is_none() && options.color_order != ColorOrder::ColorWheel);
     let default_columns = if palette.columns > 0 {
         palette.columns
     } else {
@@ -205,6 +247,10 @@ fn run(
     if options.size.is_some_and(|value| value > 256) {
         return Err("Swatch size must be between 1 and 256 pixels.".into());
     }
+    if options.color_order == ColorOrder::ColorWheel && options.size.is_some_and(|value| value != 1)
+    {
+        return Err("Color wheel layouts use one pixel per color. Set --swatch-size to 1.".into());
+    }
     let columns = match options.columns {
         Some(value) => value,
         None => ask_number(
@@ -217,17 +263,130 @@ fn run(
     };
     let size = match options.size {
         Some(value) => value,
+        None if options.color_order == ColorOrder::ColorWheel => 1,
         None => ask_number(input, output, "Swatch size (px)", 1, 256)?,
     };
+    palette.columns = columns;
+    palette.apply_order(
+        &palette.colors.clone(),
+        options.color_order,
+        options.reverse_order,
+    );
     let (width, height) = palette.dimensions(columns, size)?;
-    let mut destination = match options.output {
-        Some(path) => path,
+    let Some(destination) = destination(&options, interactive, "png", input, output)? else {
+        return Ok(());
+    };
+    palette.save(&destination, columns, size)?;
+    writeln!(
+        output,
+        "Saved {} ({width} × {height} px).",
+        destination.display()
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn run_image(
+    options: Options,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    if options.size.is_some() {
+        return Err("--swatch-size is only available for palette-to-PNG conversion.".into());
+    }
+    if options
+        .maximum_colors
+        .is_some_and(|value| value > image_palette::MAX_COLORS)
+    {
+        return Err("Maximum colors must be between 1 and 2048.".into());
+    }
+    let image = image_palette::ImageColors::read(&options.source)?;
+    writeln!(
+        output,
+        "Image: {} ({} × {} px)\nSource colors: {}",
+        options.source.display(),
+        image.width,
+        image.height,
+        image.total_colors
+    )
+    .map_err(|error| error.to_string())?;
+    let maximum = match options.maximum_colors {
+        Some(value) => value,
+        None => ask_number(
+            input,
+            output,
+            "Maximum colors",
+            image_palette::DEFAULT_COLORS,
+            image_palette::MAX_COLORS,
+        )?,
+    };
+    let name = options
+        .source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut palette = image.palette(&name, maximum)?;
+    writeln!(
+        output,
+        "Palette: {}\nColors: {}",
+        palette.name,
+        palette.colors.len()
+    )
+    .map_err(|error| error.to_string())?;
+    let columns = match options.columns {
+        Some(value) if value <= palette.max_columns() => value,
+        Some(_) => {
+            return Err(format!(
+                "Columns must be between 1 and {} for this palette.",
+                palette.max_columns()
+            ));
+        }
+        None => ask_number(
+            input,
+            output,
+            "Columns",
+            palette.columns.clamp(1, palette.max_columns()),
+            palette.max_columns(),
+        )?,
+    };
+    palette.columns = columns;
+    palette.apply_order(
+        &palette.colors.clone(),
+        options.color_order,
+        options.reverse_order,
+    );
+    let interactive = options.maximum_colors.is_none() || options.columns.is_none();
+    let Some(destination) = destination(&options, interactive, "gpl", input, output)? else {
+        return Ok(());
+    };
+    palette.save_gpl(&destination, columns)?;
+    writeln!(
+        output,
+        "Saved {} ({} colors).",
+        destination.display(),
+        palette.colors.len()
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn destination(
+    options: &Options,
+    interactive: bool,
+    extension: &str,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Option<PathBuf>, String> {
+    let mut destination = match &options.output {
+        Some(path) => path.clone(),
         None if interactive => {
-            let default = options.source.with_extension("png");
+            let default = options.source.with_extension(extension);
             let answer = line(
                 input,
                 output,
-                &format!("Output PNG [{}]: ", default.display()),
+                &format!(
+                    "Output {} [{}]: ",
+                    extension.to_uppercase(),
+                    default.display()
+                ),
             )?;
             if answer.is_empty() {
                 default
@@ -235,20 +394,26 @@ fn run(
                 PathBuf::from(answer)
             }
         }
-        None => options.source.with_extension("png"),
+        None => options.source.with_extension(extension),
     };
     if destination.extension().is_none() {
-        destination.set_extension("png");
+        destination.set_extension(extension);
     }
     if !destination
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
     {
-        return Err("The output filename must have a .png extension.".into());
+        return Err(format!(
+            "The output filename must have a .{extension} extension."
+        ));
     }
     if destination.exists() {
-        if std::fs::canonicalize(&destination).ok() == std::fs::canonicalize(&options.source).ok() {
-            return Err("The output must not overwrite the source palette.".into());
+        if std::fs::canonicalize(&destination)
+            .ok()
+            .zip(std::fs::canonicalize(&options.source).ok())
+            .is_some_and(|(output, source)| output == source)
+        {
+            return Err("The output must not overwrite the source file.".into());
         }
         if !options.force {
             if !interactive {
@@ -262,17 +427,11 @@ fn run(
             if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
                 writeln!(output, "Cancelled. No file was written.")
                     .map_err(|error| error.to_string())?;
-                return Ok(());
+                return Ok(None);
             }
         }
     }
-    palette.save(&destination, columns, size)?;
-    writeln!(
-        output,
-        "Saved {} ({width} × {height} px).",
-        destination.display()
-    )
-    .map_err(|error| error.to_string())
+    Ok(Some(destination))
 }
 
 #[cfg(test)]
@@ -309,6 +468,26 @@ mod tests {
             assert!(parse(args(&values)).is_err());
         }
         assert!(matches!(parse(args(&["--help"])), Ok(Command::Help)));
+        let Command::Convert(options) =
+            parse(args(&["image.png", "--sort", "hex", "-m", "2048"])).unwrap()
+        else {
+            panic!("expected conversion");
+        };
+        assert_eq!(options.color_order, ColorOrder::ColorCode);
+        assert_eq!(options.maximum_colors, Some(2048));
+        assert!(parse(args(&["image.png", "--sort", "unknown"])).is_err());
+        let Command::Convert(options) = parse(args(&["image.png", "--sort", "color"])).unwrap()
+        else {
+            panic!("expected conversion");
+        };
+        assert_eq!(options.color_order, ColorOrder::ColorGroups);
+        let Command::Convert(options) =
+            parse(args(&["image.png", "--sort", "wheel", "--reverse"])).unwrap()
+        else {
+            panic!("expected conversion");
+        };
+        assert_eq!(options.color_order, ColorOrder::ColorWheel);
+        assert!(options.reverse_order);
     }
 
     #[test]
@@ -323,6 +502,73 @@ mod tests {
             1
         );
         assert!(ask_number(&mut &b""[..], &mut output, "Size", 1, 256).is_err());
+    }
+
+    #[test]
+    fn image_conversion_round_trip_and_option_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.png");
+        let pixels = image::RgbaImage::from_raw(
+            4,
+            1,
+            vec![255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 128],
+        )
+        .unwrap();
+        pixels.save(&source).unwrap();
+        let mut arguments = vec![source.clone().into_os_string()];
+        arguments.extend(args(&["--max-colors", "512", "--columns", "2"]));
+        let mut output = Vec::new();
+        run(arguments.clone(), &mut &b""[..], &mut output).unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("Colors: 2"));
+        let destination = source.with_extension("gpl");
+        let palette = Palette::read(&destination).unwrap();
+        assert_eq!(palette.colors, [[255, 0, 0], [0, 0, 255]]);
+        assert_eq!(palette.columns, 2);
+        assert!(String::from_utf8_lossy(&output).contains("Source colors: 2"));
+        let sorted = directory.path().join("sorted.gpl");
+        let mut sorted_arguments = vec![source.clone().into_os_string()];
+        sorted_arguments.extend(args(&["-m", "2048", "-c", "2", "--sort", "hex", "-o"]));
+        sorted_arguments.push(sorted.clone().into_os_string());
+        run(sorted_arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+        assert_eq!(
+            Palette::read(&sorted).unwrap().colors,
+            [[0, 0, 255], [255, 0, 0]]
+        );
+        assert!(
+            run(arguments.clone(), &mut &b""[..], &mut Vec::new())
+                .unwrap_err()
+                .contains("already exists")
+        );
+        arguments.push("--force".into());
+        run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+        let round_trip = directory.path().join("roundtrip.png");
+        let mut arguments = vec![destination.into_os_string()];
+        arguments.extend(args(&["-c", "2", "-s", "1", "-o"]));
+        arguments.push(round_trip.clone().into_os_string());
+        run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+        let rendered = image::open(round_trip).unwrap().into_rgba8();
+        assert_eq!(rendered.into_raw(), [255, 0, 0, 255, 0, 0, 255, 255]);
+        for flags in [
+            vec!["-m", "2049", "-c", "2"],
+            vec!["-m", "512", "-c", "3"],
+            vec!["-s", "1"],
+        ] {
+            let mut arguments = vec![source.clone().into_os_string()];
+            arguments.extend(args(&flags));
+            assert!(run(arguments, &mut &b""[..], &mut Vec::new()).is_err());
+        }
+        let interactive = directory.path().join("interactive.gpl");
+        run(
+            vec![
+                source.into_os_string(),
+                "-o".into(),
+                interactive.clone().into_os_string(),
+            ],
+            &mut &b"512\n2\n"[..],
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(Palette::read(&interactive).unwrap().colors, palette.colors);
     }
 
     #[test]
@@ -363,5 +609,48 @@ mod tests {
         arguments.push("--force".into());
         run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn exports_a_pixel_wheel_using_columns_without_a_swatch_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("wheel.gpl");
+        let original = vec![
+            [255, 0, 0],
+            [255, 128, 0],
+            [255, 255, 0],
+            [0, 255, 0],
+            [0, 255, 255],
+            [0, 0, 255],
+            [255, 0, 255],
+            [255, 0, 128],
+            [255, 255, 255],
+        ];
+        Palette {
+            name: "Wheel".into(),
+            columns: 3,
+            colors: original.clone(),
+        }
+        .save_gpl(&source, 3)
+        .unwrap();
+        let mut arguments = vec![source.into_os_string()];
+        arguments.extend(args(&["--sort", "wheel", "--columns", "3"]));
+        run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+        let image = image::open(directory.path().join("wheel.png"))
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(image.dimensions(), (3, 3));
+        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        let mut actual: Vec<_> = image
+            .pixels()
+            .map(|pixel| {
+                assert_eq!(pixel[3], 255);
+                [pixel[0], pixel[1], pixel[2]]
+            })
+            .collect();
+        actual.sort();
+        let mut expected = original;
+        expected.sort();
+        assert_eq!(actual, expected);
     }
 }
