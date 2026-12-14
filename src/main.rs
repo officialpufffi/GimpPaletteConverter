@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod formats;
 mod image_palette;
 mod palette;
 mod settings;
@@ -8,6 +9,7 @@ mod updater;
 mod wheel;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
+use formats::Format;
 use palette::{ColorOrder, Entry, Palette};
 use std::{io::Cursor, path::PathBuf, sync::mpsc, time::Duration};
 
@@ -136,6 +138,7 @@ struct PaletteApp {
     original_colors: Vec<[u8; 3]>,
     color_order: ColorOrder,
     reverse_order: bool,
+    output_format: Format,
     clipboard: clipboard::Clipboard,
     paste_shortcut: clipboard::PasteShortcut,
 }
@@ -160,10 +163,11 @@ impl PaletteApp {
             pending_image: None,
             source_name: String::new(),
             default_columns: 8,
-            auto_columns: false,
+            auto_columns: true,
             original_colors: Vec::new(),
             color_order: ColorOrder::Original,
             reverse_order: false,
+            output_format: Format::Png,
             clipboard: clipboard::Clipboard::default(),
             paste_shortcut: clipboard::PasteShortcut::default(),
         }
@@ -175,10 +179,7 @@ impl PaletteApp {
         if self.pending_image.is_some() {
             return;
         }
-        if !path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("gpl"))
-        {
+        if !formats::is_palette(&path) {
             let name = path
                 .file_stem()
                 .unwrap_or_default()
@@ -190,7 +191,7 @@ impl PaletteApp {
             });
             return;
         }
-        match Palette::read(&path) {
+        match formats::read(&path) {
             Ok(palette) => {
                 self.use_palette(palette, Some(path));
             }
@@ -218,6 +219,7 @@ impl PaletteApp {
 
     fn use_palette(&mut self, palette: Palette, source: Option<PathBuf>) {
         self.clear();
+        self.output_format = Format::Png;
         self.source_name = palette.name.clone();
         self.original_colors = palette.colors.clone();
         self.default_columns = if palette.columns > 0 {
@@ -243,6 +245,7 @@ impl PaletteApp {
     ) {
         self.clear();
         self.image_mode = true;
+        self.output_format = Format::Gpl;
         self.preferences.open = false;
         self.status = "Reading image colors…".into();
         let (sender, receiver) = mpsc::channel();
@@ -276,8 +279,13 @@ impl PaletteApp {
 
     fn valid_export(&self) -> bool {
         self.palette.as_ref().is_some_and(|palette| {
-            self.image_mode || palette.dimensions(self.columns, self.size).is_ok()
+            !self.output_format.has_layout()
+                || palette.dimensions(self.columns, self.export_size()).is_ok()
         })
+    }
+
+    fn export_size(&self) -> usize {
+        if self.image_mode { 1 } else { self.size }
     }
 
     fn columns_ui(&mut self, ui: &mut egui::Ui, height: f32) {
@@ -341,19 +349,29 @@ impl PaletteApp {
         let Some(palette) = &self.palette else {
             return;
         };
-        let result = if self.image_mode {
-            self.clipboard.copy_palette(palette, self.columns)
+        let result = if self.output_format == Format::Png {
+            self.clipboard
+                .copy_image(palette, self.columns, self.export_size())
         } else {
-            self.clipboard.copy_image(palette, self.columns, self.size)
+            formats::text(
+                palette,
+                self.output_format,
+                self.columns,
+                self.export_size(),
+            )
+            .and_then(|text| self.clipboard.copy_text(text))
         };
         match result {
             Ok(()) => {
-                self.status = if self.image_mode {
-                    "Copied GIMP palette text to clipboard."
-                } else {
-                    "Copied PNG image to clipboard."
-                }
-                .into();
+                self.status = format!(
+                    "Copied {} {} to clipboard.",
+                    self.output_format.label(),
+                    if self.output_format == Format::Png {
+                        "image"
+                    } else {
+                        "palette text"
+                    }
+                );
                 self.error = false;
             }
             Err(error) => {
@@ -434,8 +452,8 @@ impl PaletteApp {
 
     fn browse(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Open GIMP palette")
-            .add_filter("GIMP palettes", &["gpl"]);
+            .set_title("Open palette")
+            .add_filter("Palettes", formats::PALETTE_EXTENSIONS);
         let root = palette::gimp_root();
         if root.is_dir() {
             dialog = dialog.set_directory(root);
@@ -455,25 +473,14 @@ impl PaletteApp {
         let Some(palette) = &self.palette else {
             return;
         };
-        let extension = if self.image_mode { "gpl" } else { "png" };
+        let extension = self.output_format.extension();
         let source = self
             .source
             .clone()
             .unwrap_or_else(|| PathBuf::from(&self.source_name));
         let mut dialog = rfd::FileDialog::new()
-            .set_title(if self.image_mode {
-                "Save GIMP palette"
-            } else {
-                "Save palette as PNG"
-            })
-            .add_filter(
-                if self.image_mode {
-                    "GIMP palette"
-                } else {
-                    "PNG image"
-                },
-                &[extension],
-            )
+            .set_title(format!("Save {}", self.output_format.label()))
+            .add_filter(self.output_format.label(), &[extension])
             .set_file_name(
                 source
                     .with_extension(extension)
@@ -509,11 +516,13 @@ impl PaletteApp {
             self.error = true;
             return;
         }
-        let result = if self.image_mode {
-            palette.save_gpl(&path, self.columns)
-        } else {
-            palette.save(&path, self.columns, self.size)
-        };
+        let result = formats::save(
+            palette,
+            &path,
+            self.output_format,
+            self.columns,
+            self.export_size(),
+        );
         match result {
             Ok(()) => {
                 self.status = format!("Saved {}", path.display());
@@ -620,7 +629,7 @@ impl PaletteApp {
                 if shown == 0 {
                     ui.add_space(25.0);
                     ui.label(if self.entries.is_empty() {
-                        "No palettes found. Use Browse files to choose a .gpl file."
+                        "No GIMP palettes found. Use Browse files to open another palette."
                     } else {
                         "No palettes match your search."
                     });
@@ -631,6 +640,119 @@ impl PaletteApp {
         }
     }
 
+    fn save_control(&mut self, ui: &mut egui::Ui, height: f32) {
+        let valid = self.valid_export();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(144.0, height), Sense::hover());
+        let split = rect.right() - 32.0;
+        let save_rect = Rect::from_min_max(rect.min, Pos2::new(split, rect.bottom()));
+        let format_rect = Rect::from_min_max(Pos2::new(split, rect.top()), rect.max);
+        let save = ui.interact(
+            save_rect,
+            ui.id().with("save_export"),
+            if valid {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let format = ui.interact(format_rect, ui.id().with("export_format"), Sense::click());
+        let label = format!("Save {}…", self.output_format.label());
+        save.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, valid, &label));
+        format.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Choose export format")
+        });
+        let background = if valid {
+            Color32::from_rgb(44, 91, 158)
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(39, 57, 82)
+        } else {
+            Color32::from_rgb(193, 208, 229)
+        };
+        ui.painter().rect_filled(rect, 4, background);
+        for (response, bounds, corners) in [
+            (
+                &save,
+                save_rect,
+                egui::CornerRadius {
+                    nw: 4,
+                    sw: 4,
+                    ne: 0,
+                    se: 0,
+                },
+            ),
+            (
+                &format,
+                format_rect,
+                egui::CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: 4,
+                    se: 4,
+                },
+            ),
+        ] {
+            if response.hovered() && (valid || response.id == format.id) {
+                ui.painter()
+                    .rect_filled(bounds, corners, Color32::from_white_alpha(20));
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    bounds.shrink(2.0),
+                    2,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        let text_color = if valid {
+            Color32::WHITE
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.painter().text(
+            save_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            egui::TextStyle::Button.resolve(ui.style()),
+            text_color,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(split, rect.top() + 8.0),
+                Pos2::new(split, rect.bottom() - 8.0),
+            ],
+            egui::Stroke::new(1.0_f32, Color32::from_white_alpha(45)),
+        );
+        let center = format_rect.center();
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                center + Vec2::new(-4.0, -2.0),
+                center + Vec2::new(4.0, -2.0),
+                center + Vec2::new(0.0, 2.0),
+            ],
+            if valid {
+                Color32::WHITE
+            } else {
+                ui.visuals().text_color()
+            },
+            egui::Stroke::NONE,
+        ));
+        if valid && save.clicked() {
+            self.save();
+        }
+        egui::Popup::menu(&format).width(144.0).show(|ui| {
+            for output in Format::ALL {
+                if ui
+                    .selectable_value(&mut self.output_format, output, output.label())
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+        });
+        format.on_hover_text("Choose export format. Also used for Copy to clipboard.");
+    }
+
     fn clipboard_actions_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
@@ -639,7 +761,7 @@ impl PaletteApp {
                     egui::Button::new("Paste from clipboard")
                         .min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                 )
-                .on_hover_text("Paste an image, file or GPL text (Ctrl+V)")
+                .on_hover_text("Paste an image, file or palette text (Ctrl+V)")
                 .clicked()
             {
                 self.paste(None);
@@ -650,11 +772,15 @@ impl PaletteApp {
                     valid,
                     egui::Button::new("Copy to clipboard").min_size(Vec2::new(0.0, CONTROL_HEIGHT)),
                 )
-                .on_hover_text(if self.image_mode {
-                    "Copy the GIMP palette as GPL text"
-                } else {
-                    "Copy the exported PNG image"
-                })
+                .on_hover_text(format!(
+                    "Copy {} {}",
+                    self.output_format.label(),
+                    if self.output_format == Format::Png {
+                        "image data"
+                    } else {
+                        "palette text"
+                    }
+                ))
                 .clicked()
             {
                 self.copy_to_clipboard();
@@ -689,10 +815,7 @@ impl PaletteApp {
                         self.browse_image();
                     }
                 });
-                let valid = self.valid_export();
-                if ui.add_enabled_ui(valid, |ui| ui.add_sized([144.0, button_height], egui::Button::new(RichText::new(if self.image_mode { "Save GPL…" } else { "Save PNG…" }).color(Color32::WHITE)).fill(Color32::from_rgb(44, 91, 158)))).inner.clicked() {
-                    self.save();
-                }
+                self.save_control(ui, button_height);
             });
             ui.add_space(12.0);
             let (separator, _) = ui.allocate_exact_size(Vec2::new(1.0, controls_height), Sense::hover());
@@ -715,6 +838,7 @@ impl PaletteApp {
                         ui.label("Swatch size");
                         ui.add_sized([64.0, button_height], egui::DragValue::new(&mut self.size).range(1..=256).speed(0.2).suffix(" px"));
                     }
+
                 });
                 ui.horizontal(|ui| {
                     ui.label("Sort");
@@ -765,10 +889,10 @@ impl PaletteApp {
                 })
                 .color(ui.visuals().weak_text_color()),
             );
-            if let Err(error) =
-                palette.dimensions(self.columns, if self.image_mode { 1 } else { self.size })
-            {
-                ui.colored_label(Color32::from_rgb(255, 160, 150), error);
+            if self.output_format.has_layout() {
+                if let Err(error) = palette.dimensions(self.columns, self.export_size()) {
+                    ui.colored_label(Color32::from_rgb(255, 160, 150), error);
+                }
             }
         } else {
             ui.label(RichText::new("No file selected").color(ui.visuals().weak_text_color()));
@@ -814,7 +938,7 @@ impl PaletteApp {
                 if self.pending_image.is_some() {
                     "Reading image colors…"
                 } else {
-                    "Drop a .gpl palette or image here"
+                    "Drop a palette or image here"
                 },
                 FontId::proportional(21.0),
                 ui.visuals().text_color(),
@@ -822,7 +946,7 @@ impl PaletteApp {
             ui.painter().text(
                 rect.center() + Vec2::new(0.0, 20.0),
                 Align2::CENTER_CENTER,
-                "PNG, JPEG, BMP or WebP · Ctrl+V to paste",
+                "GPL, HEX, CSV, JSON, SVG or image · Ctrl+V to paste",
                 FontId::proportional(14.0),
                 ui.visuals().weak_text_color(),
             );
@@ -831,7 +955,9 @@ impl PaletteApp {
                     .set_title("Open palette or image")
                     .add_filter(
                         "Palettes and images",
-                        &["gpl", "png", "jpg", "jpeg", "bmp", "webp"],
+                        &[
+                            "gpl", "hex", "csv", "json", "svg", "png", "jpg", "jpeg", "bmp", "webp",
+                        ],
                     )
                     .pick_file()
                 {

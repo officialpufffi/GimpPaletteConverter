@@ -1,9 +1,14 @@
+#[allow(dead_code)]
+mod formats;
 mod image_palette;
 #[allow(dead_code)]
 mod palette;
 mod wheel;
 
-use palette::{ColorOrder, Palette};
+use formats::Format;
+use palette::ColorOrder;
+#[cfg(test)]
+use palette::Palette;
 use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
@@ -13,10 +18,10 @@ use std::{
 
 const HELP: &str = "GimpPaletteConverter CLI
 
-Usage: GimpPaletteConverter-cli <palette.gpl|image> [OPTIONS]
+Usage: GimpPaletteConverter-cli <palette|image> [OPTIONS]
 
 The palette name and color count are printed before conversion.
-Palettes become PNG images; PNG, JPEG, BMP and WebP images become GIMP palettes.
+Palettes: GPL, HEX, CSV, JSON, SVG. Images: PNG, JPEG, BMP, WebP.
 Missing conversion options are requested interactively.
 
 Options:
@@ -25,7 +30,8 @@ Options:
   -m, --max-colors <NUMBER>   Image color limit, 1 to 2048 (default: 256)
       --sort <ORDER>         original, hex, color or wheel (default: original)
       --reverse              Reverse the color order without changing RGB values
-  -o, --output <FILE>         Output PNG or GPL (default: beside the source)
+      --format <FORMAT>     png, gpl, hex, csv, json or svg
+  -o, --output <FILE>         Output file; its extension selects the format
   -f, --force                 Overwrite an existing output file
   -h, --help                  Show this help
   -V, --version               Show the application version
@@ -46,6 +52,7 @@ struct Options {
     maximum_colors: Option<usize>,
     color_order: ColorOrder,
     reverse_order: bool,
+    output_format: Option<Format>,
 }
 
 #[derive(Debug)]
@@ -97,7 +104,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
                 }
                 Some(
                     "-c" | "--columns" | "-s" | "--swatch-size" | "-m" | "--max-colors" | "-o"
-                    | "--output" | "--sort",
+                    | "--output" | "--sort" | "--format",
                 ) => {
                     let value = args.next().ok_or_else(|| {
                         format!("{} requires a value.", argument.to_string_lossy())
@@ -124,6 +131,14 @@ fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
                                     );
                                 }
                             };
+                        }
+                        Some("--format") => {
+                            options.output_format = Some(
+                                value
+                                    .to_str()
+                                    .and_then(Format::from_name)
+                                    .ok_or("Format must be png, gpl, hex, csv, json or svg.")?,
+                            )
                         }
                         _ => options.output = Some(PathBuf::from(value)),
                     }
@@ -209,17 +224,14 @@ fn run(
         }
         Command::Convert(options) => options,
     };
-    if !options
-        .source
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("gpl"))
-    {
+    if !formats::is_palette(&options.source) {
         return run_image(options, input, output);
     }
     if options.maximum_colors.is_some() {
         return Err("--max-colors is only available for image-to-palette conversion.".into());
     }
-    let mut palette = Palette::read(&options.source)?;
+    let format = output_format(&options, Format::Png)?;
+    let mut palette = formats::read(&options.source)?;
     writeln!(
         output,
         "Palette: {}\nColors: {}",
@@ -228,7 +240,9 @@ fn run(
     )
     .map_err(|error| error.to_string())?;
     let interactive = options.columns.is_none()
-        || (options.size.is_none() && options.color_order != ColorOrder::ColorWheel);
+        || (format.has_layout()
+            && options.size.is_none()
+            && options.color_order != ColorOrder::ColorWheel);
     let default_columns = if palette.columns > 0 {
         palette.columns
     } else {
@@ -263,7 +277,7 @@ fn run(
     };
     let size = match options.size {
         Some(value) => value,
-        None if options.color_order == ColorOrder::ColorWheel => 1,
+        None if options.color_order == ColorOrder::ColorWheel || !format.has_layout() => 1,
         None => ask_number(input, output, "Swatch size (px)", 1, 256)?,
     };
     palette.columns = columns;
@@ -272,15 +286,20 @@ fn run(
         options.color_order,
         options.reverse_order,
     );
-    let (width, height) = palette.dimensions(columns, size)?;
-    let Some(destination) = destination(&options, interactive, "png", input, output)? else {
+    if format.has_layout() {
+        palette.dimensions(columns, size)?;
+    }
+    let Some(destination) = destination(&options, interactive, format.extension(), input, output)?
+    else {
         return Ok(());
     };
-    palette.save(&destination, columns, size)?;
+    formats::save(&palette, &destination, format, columns, size)?;
     writeln!(
         output,
-        "Saved {} ({width} × {height} px).",
-        destination.display()
+        "Saved {} ({} colors, {}).",
+        destination.display(),
+        palette.colors.len(),
+        format.label()
     )
     .map_err(|error| error.to_string())
 }
@@ -290,8 +309,14 @@ fn run_image(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    if options.size.is_some() {
-        return Err("--swatch-size is only available for palette-to-PNG conversion.".into());
+    let format = output_format(&options, Format::Gpl)?;
+    if options.size.is_some() && !format.has_layout() {
+        return Err("--swatch-size only applies to PNG and SVG output.".into());
+    }
+    if options.size.is_some_and(|size| {
+        size > 256 || (options.color_order == ColorOrder::ColorWheel && size != 1)
+    }) {
+        return Err("Swatch size must be 1–256 pixels, or 1 for Color wheel.".into());
     }
     if options
         .maximum_colors
@@ -355,10 +380,17 @@ fn run_image(
         options.reverse_order,
     );
     let interactive = options.maximum_colors.is_none() || options.columns.is_none();
-    let Some(destination) = destination(&options, interactive, "gpl", input, output)? else {
+    let Some(destination) = destination(&options, interactive, format.extension(), input, output)?
+    else {
         return Ok(());
     };
-    palette.save_gpl(&destination, columns)?;
+    formats::save(
+        &palette,
+        &destination,
+        format,
+        columns,
+        options.size.unwrap_or(1),
+    )?;
     writeln!(
         output,
         "Saved {} ({} colors).",
@@ -366,6 +398,19 @@ fn run_image(
         palette.colors.len()
     )
     .map_err(|error| error.to_string())
+}
+
+fn output_format(options: &Options, default: Format) -> Result<Format, String> {
+    if let Some(format) = options.output_format {
+        return Ok(format);
+    }
+    match options.output.as_ref().and_then(|path| path.extension()) {
+        Some(extension) => extension
+            .to_str()
+            .and_then(Format::from_name)
+            .ok_or_else(|| "Output extension must be png, gpl, hex, csv, json or svg.".into()),
+        None => Ok(default),
+    }
 }
 
 fn destination(
@@ -652,5 +697,86 @@ mod tests {
         let mut expected = original;
         expected.sort();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn converts_every_new_file_format_and_preserves_overwrite_protection() {
+        let directory = tempfile::tempdir().unwrap();
+        let palette = Palette {
+            name: "Formats".into(),
+            columns: 2,
+            colors: vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+        };
+        for format in [Format::Hex, Format::Csv, Format::Json, Format::Svg] {
+            let source = directory
+                .path()
+                .join(format!("source.{}", format.extension()));
+            formats::save(&palette, &source, format, 2, 1).unwrap();
+            let png = source.with_extension("png");
+            let mut arguments = vec![source.clone().into_os_string()];
+            arguments.extend(args(&["-c", "2", "-s", "1", "-o"]));
+            arguments.push(png.clone().into_os_string());
+            run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+            assert_eq!(
+                image::open(&png).unwrap().into_rgba8().get_pixel(0, 0).0,
+                [255, 0, 0, 255]
+            );
+            std::fs::remove_file(png).unwrap();
+            let target = directory
+                .path()
+                .join(format!("export.{}", format.extension()));
+            let mut arguments = vec![source.clone().into_os_string()];
+            arguments.extend(args(&["-c", "2", "-o"]));
+            arguments.push(target.clone().into_os_string());
+            if format.has_layout() {
+                arguments.extend(args(&["-s", "1"]));
+            }
+            run(arguments.clone(), &mut &b""[..], &mut Vec::new()).unwrap();
+            assert_eq!(formats::read(&target).unwrap().colors, palette.colors);
+            assert!(
+                run(arguments, &mut &b""[..], &mut Vec::new())
+                    .unwrap_err()
+                    .contains("already exists")
+            );
+            let mut same_source = vec![source.clone().into_os_string()];
+            same_source.extend(args(&["-c", "2", "-s", "1", "-f", "-o"]));
+            same_source.push(source.into_os_string());
+            assert!(
+                run(same_source, &mut &b""[..], &mut Vec::new())
+                    .unwrap_err()
+                    .contains("source")
+            );
+        }
+        let source = directory.path().join("image.png");
+        image::RgbImage::from_raw(2, 1, vec![255, 0, 0, 0, 255, 0])
+            .unwrap()
+            .save(&source)
+            .unwrap();
+        for format in [Format::Hex, Format::Csv, Format::Json, Format::Svg] {
+            let target = directory
+                .path()
+                .join(format!("image.{}", format.extension()));
+            let mut arguments = vec![source.clone().into_os_string()];
+            arguments.extend(args(&["-m", "256", "-c", "2", "-o"]));
+            arguments.push(target.clone().into_os_string());
+            run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+            assert_eq!(
+                formats::read(&target).unwrap().colors,
+                [[255, 0, 0], [0, 255, 0]]
+            );
+        }
+        let source = directory.path().join("explicit.gpl");
+        palette.save_gpl(&source, 2).unwrap();
+        let target = directory.path().join("explicit-output");
+        let mut arguments = vec![source.into_os_string()];
+        arguments.extend(args(&["--columns", "2", "--format", "json", "--output"]));
+        arguments.push(target.clone().into_os_string());
+        run(arguments, &mut &b""[..], &mut Vec::new()).unwrap();
+        assert_eq!(
+            formats::read(&target.with_extension("json"))
+                .unwrap()
+                .colors,
+            palette.colors
+        );
     }
 }

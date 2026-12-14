@@ -2,6 +2,8 @@
 
 A small Rust desktop app that converts GIMP `.gpl` palettes into PNG images and extracts GIMP palettes from images. File actions and conversion controls are separated, with consistent control heights. Open or drop a file, or paste with **Ctrl+V**. Clipboard actions are below the preview on the left; **Clear** is on the right. **Reset** restores the default column count; enable **Auto reset** to update columns automatically when the palette color count changes.
 
+![GimpPaletteConverter main window in dark mode](assets/app-screenshot.png)
+
 Choose **Original order**, **Color code (HEX)**, **Color groups** or **Color wheel**. Color groups start with neutrals from black to white, then group similar hues from dark to light. Color wheel keeps the rectangular pixel grid: white or the nearest available color is placed near the center, with stronger colors arranged by hue around rectangular rings toward the edge. Every palette entry is used exactly once. **Reverse** reverses list order or the wheel's direction without changing RGB values or moving the light center to the edge.
 
 For color wheels, **Columns** still controls the image width and every color occupies one pixel in PNG exports and image clipboard copies. The preview scales this grid to fit the window. Changing columns recalculates the arrangement. GPL exports store the same row order and column count. Unused cells at the end of the last row remain transparent.
@@ -10,7 +12,18 @@ For color wheels, **Columns** still controls the image width and every color occ
 
 **Image → Palette:** Open a PNG, JPEG, BMP or WebP image and choose a maximum of 1–2048 colors (default 256). The original image's total unique RGB color count is shown separately from the extracted palette size. Images within the chosen limit keep their exact RGB colors, with duplicates removed. Larger palettes contain the requested number of distinct representative source colors: an image with 884 colors produces 512 palette colors when 512 is selected. Original order follows the first appearance of colors or color groups in the image. Fully transparent pixels are ignored; partially transparent pixels keep their RGB values, since `.gpl` does not store transparency. Choose the palette columns and save the `.gpl` file. Image input is limited to 32 million pixels and 16,384 pixels per side.
 
-**Clipboard:** Paste image data, a copied palette/image file, a local file path or GPL text. **Copy to clipboard** copies a palette-to-PNG result as an image, or an image-to-palette result as GPL text. Paste that text back into the app or a text editor. Clipboard data on Linux may require the app to stay open when no clipboard manager is running.
+**Export and clipboard:** Choose PNG, GPL, HEX, CSV, JSON or SVG using the small arrow beside **Save**. **Save** and **Copy to clipboard** use the same format, columns and color order. PNG is copied as an image; the other formats are copied as text. Paste images, copied files, local paths or GPL/HEX/CSV/JSON/SVG text with Ctrl+V. Clipboard data on Linux may require the app to stay open when no clipboard manager is running.
+
+## Palette formats
+
+| Format | Import and export |
+| --- | --- |
+| HEX | One RGB color per line, such as `#FF8800`. Imports also accept short HEX and bare RGB HEX values. |
+| CSV | `hex,r,g,b` columns. Imports also accept HEX-only or RGB-only columns, optional headers and semicolon separators. |
+| JSON | Name, columns and color objects containing HEX and RGB. Imports also accept arrays of HEX strings or RGB arrays. |
+| SVG | Vector swatch grid with name and columns. Imports extract solid fill/stroke colors, inline/inherited styles and gradient-stop colors. External stylesheets and embedded images are not rendered. |
+
+All palette formats preserve color order and duplicate entries. JSON, SVG and GPL preserve palette name and columns; HEX and CSV contain the color list. Open these files with **Open palette…**, drop them into the preview or paste their text.
 
 ## Install
 
@@ -42,7 +55,7 @@ The updater supports Windows x64 and Linux x64 and requires a writable applicati
 
 ## CLI
 
-Builds include a separate console executable, `GimpPaletteConverter-cli.exe` on Windows and `GimpPaletteConverter-cli` on Linux. Pass a palette or image path to convert interactively. Palettes produce PNG files; images produce `.gpl` files. Press Enter to accept a suggested value; swatch size defaults to 1 pixel and the image color limit defaults to 256.
+Builds include a separate console executable, `GimpPaletteConverter-cli.exe` on Windows and `GimpPaletteConverter-cli` on Linux. Pass a palette or image path to convert interactively. By default, palettes produce PNG and images produce GPL. Select another output through the filename extension or `--format png|gpl|hex|csv|json|svg`. Press Enter to accept a suggested value; swatch size defaults to 1 pixel and the image color limit defaults to 256.
 
 After installation, run `GimpPaletteConverter-cli` from any folder. Development installations use `GimpPaletteConverter-cli-dev` on both platforms. Portable executables can still be run by their full or relative path.
 
@@ -51,6 +64,8 @@ GimpPaletteConverter-cli "C:/Palettes/example.gpl"
 GimpPaletteConverter-cli "C:/Palettes/example.gpl" --columns 8 --swatch-size 1 --output "palette.png"
 GimpPaletteConverter-cli "C:/Images/example.png" --max-colors 2048 --columns 16 --sort hex --output "sorted.gpl"
 GimpPaletteConverter-cli "C:/Palettes/example.gpl" --sort wheel --columns 16 --output "wheel.png"
+GimpPaletteConverter-cli "C:/Palettes/example.json" --columns 16 --output "palette.csv"
+GimpPaletteConverter-cli "C:/Images/example.png" --max-colors 256 --columns 16 --format svg --output "palette.svg"
 ```
 
 ```bash
@@ -59,11 +74,11 @@ GimpPaletteConverter-cli ~/palettes/example.gpl -c 8 -s 1 -o palette.png
 GimpPaletteConverter-cli ~/images/example.jpg -m 256 -c 16 -o image.gpl
 ```
 
-To skip prompts, specify columns plus swatch size for palette-to-PNG exports, columns alone for `--sort wheel` (swatch size is fixed to 1), or columns plus maximum colors for image-to-GPL input. Use `--sort original` (default), `--sort hex`, `--sort color` or `--sort wheel`, and add `--reverse` to reverse the sequence or wheel direction. Columns cannot exceed the extracted color count (maximum 256 columns). Output defaults to a PNG or GPL beside the source. Existing files require confirmation in interactive mode or `--force` without prompts. Use `--help` for all options. Passing a palette or image to the regular application opens its graphical preview. The CLI works without a graphical desktop.
+To skip prompts, specify columns plus swatch size for palette-to-PNG/SVG exports, columns alone for text output or `--sort wheel` (swatch size is fixed to 1), or columns plus maximum colors for image input. Use `--sort original` (default), `--sort hex`, `--sort color` or `--sort wheel`, and add `--reverse` to reverse the sequence or wheel direction. Columns cannot exceed the extracted color count (maximum 256 columns). Output defaults beside the source. Existing files require confirmation in interactive mode or `--force` without prompts. Use `--help` for all options. Passing a palette or image to the regular application opens its graphical preview. The CLI works without a graphical desktop.
 
 ## Build
 
-Install the current stable [Rust toolchain](https://rustup.rs/) and download or clone this repository. Run commands from the project folder. Omit the release flag for development builds, or add `-IncludeSource` (Windows) / `--include-source` (Linux) to package the source files alongside the executables.
+Install the current stable [Rust toolchain](https://rustup.rs/) and download or clone this repository. Run commands from the project folder. Development builds keep the current base version directly under `dist/dev/` and move other version groups to `dist/dev/archive/<base-version>/`. Existing archive entries are never overwritten, and numbering also checks the archive. Archiving happens only after a successful development build. Release builds keep the latest output in `dist/release/windows/` or `dist/release/linux/` and archive the previous output under `dist/release/archive/<version>/<platform>/`. Repeated builds of the same version receive numbered archive folders. New releases are packaged before replacing the current output; older outputs without a detectable version use a dated `unversioned` folder. Omit the release flag for development builds, or add `-IncludeSource` (Windows) / `--include-source` (Linux) to package the source files alongside the executables.
 
 ### Windows
 

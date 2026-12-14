@@ -68,18 +68,20 @@ fn text_content(text: &str) -> Result<Option<Content>, String> {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
-    if lines.len() != 1 {
-        return Ok(None);
+    if lines.len() == 1 {
+        let value = lines[0].trim_matches('"');
+        let path = if value.starts_with("file:") {
+            url::Url::parse(value)
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+        } else {
+            Some(PathBuf::from(value))
+        };
+        if let Some(path) = path.filter(|path| path.is_file()) {
+            return Ok(Some(Content::File(path)));
+        }
     }
-    let value = lines[0].trim_matches('"');
-    let path = if value.starts_with("file:") {
-        url::Url::parse(value)
-            .ok()
-            .and_then(|url| url.to_file_path().ok())
-    } else {
-        Some(PathBuf::from(value))
-    };
-    Ok(path.filter(|path| path.is_file()).map(Content::File))
+    crate::formats::clipboard_palette(text).map(|palette| palette.map(Content::Palette))
 }
 
 impl Clipboard {
@@ -126,13 +128,12 @@ impl Clipboard {
             });
         }
         Err(
-            "Copy an image, a palette file, a file path or GIMP palette text, then paste again."
+            "Copy an image, a palette file/path, or GPL, HEX, CSV, JSON or SVG text, then paste again."
                 .into(),
         )
     }
 
-    pub fn copy_palette(&mut self, palette: &Palette, columns: usize) -> Result<(), String> {
-        let text = palette.to_gpl(columns)?;
+    pub fn copy_text(&mut self, text: String) -> Result<(), String> {
         self.native()?
             .set_text(text)
             .map_err(|error| format!("Could not copy palette: {error}"))
@@ -211,5 +212,32 @@ mod tests {
         );
         assert!(text_content("not a file or palette").unwrap().is_none());
         assert!(text_content("GIMP Palette\n256 0 0\n").is_err());
+    }
+
+    #[test]
+    fn pastes_all_palette_text_formats_and_paths_containing_commas() {
+        let palette = Palette {
+            name: "Clipboard formats".into(),
+            columns: 2,
+            colors: vec![[11, 22, 33], [44, 55, 66]],
+        };
+        for format in crate::formats::Format::ALL
+            .into_iter()
+            .filter(|format| *format != crate::formats::Format::Png)
+        {
+            let text = crate::formats::text(&palette, format, 2, 1).unwrap();
+            let Content::Palette(imported) = text_content(&text).unwrap().unwrap() else {
+                panic!("expected palette text");
+            };
+            assert_eq!(imported.colors, palette.colors);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("palette, example.csv");
+        std::fs::write(&path, "hex\n#FF0000\n").unwrap();
+        let Content::File(imported) = text_content(&path.to_string_lossy()).unwrap().unwrap()
+        else {
+            panic!("expected file path");
+        };
+        assert_eq!(imported, path);
     }
 }
