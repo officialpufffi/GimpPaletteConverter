@@ -1,6 +1,6 @@
 [package]
 name = "gimp-palette-converter"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Convert GIMP palettes to PNG images and images to GIMP palettes"
 default-run = "GimpPaletteConverter"

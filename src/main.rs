@@ -1029,6 +1029,8 @@ impl eframe::App for PaletteApp {
                             }
                             self.preferences.open = !self.preferences.open;
                         }
+                        #[cfg(gpc_dev_build)]
+                        self.preferences.debug_menu(ui);
                     });
                 });
             });

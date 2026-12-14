@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align2, Color32, Sense, Vec2};
+use eframe::egui::{self, Color32, Sense, Vec2};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,6 +15,145 @@ pub const REPOSITORY: &str = "https://github.com/officialpufffi/GimpPaletteConve
 const RELEASE_API: &str =
     "https://api.github.com/repos/officialpufffi/GimpPaletteConverter/releases/latest";
 const DAY: u64 = 86_400;
+
+pub fn is_development_build() -> bool {
+    cfg!(gpc_dev_build)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateAction {
+    Update,
+    Skip,
+    Remind,
+}
+
+fn update_dialog(
+    ctx: &egui::Context,
+    release: &Release,
+    error: Option<&str>,
+    reminder_days: &mut u16,
+    _preview: bool,
+) -> Option<UpdateAction> {
+    let mut action = None;
+    let width = 456.0_f32.min((ctx.content_rect().width() - 64.0).max(280.0));
+    let response = egui::Modal::new(egui::Id::new("update_notification"))
+        .frame(
+            egui::Frame::popup(&ctx.style())
+                .inner_margin(24)
+                .corner_radius(12),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Update available").size(23.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Remind me later").clicked() {
+                        action = Some(UpdateAction::Remind);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(format!("GimpPaletteConverter {}", release.version)).size(18.0).strong());
+                ui.label("A newer version is ready to download.");
+                ui.add_space(2.0);
+                ui.weak("The update is downloaded and verified, then installed when you close the app. You can also restart to install it immediately.");
+                #[cfg(gpc_dev_build)]
+                if _preview {
+                    ui.add_space(4.0);
+                    ui.weak("Debug preview · No download or settings changes.");
+                }
+                if let Some(error) = error {
+                    ui.colored_label(Color32::from_rgb(220, 90, 75), error);
+                    ui.hyperlink_to("Open GitHub downloads", &release.url);
+                }
+            });
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(Vec2::new(width, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.spacing_mut().button_padding.y = 6.0;
+                ui.add_space(((ui.available_width() - 252.0) / 2.0).max(0.0));
+                ui.label("Remind me again in");
+                ui.add_sized([82.0, 32.0], egui::DragValue::new(reminder_days).range(1..=30).suffix(" days"));
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let button_width = ((ui.available_width() - 16.0) / 3.0).min(136.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(((ui.available_width() - button_width * 3.0 - 16.0) / 2.0).max(0.0));
+                if ui.add_sized([button_width, 36.0], egui::Button::new(egui::RichText::new("Update now").color(Color32::WHITE)).fill(Color32::from_rgb(44, 91, 158))).clicked() {
+                    action = Some(UpdateAction::Update);
+                }
+                if ui.add_sized([button_width, 36.0], egui::Button::new("Skip this version")).clicked() {
+                    action = Some(UpdateAction::Skip);
+                }
+                if ui.add_sized([button_width, 36.0], egui::Button::new("Remind me later")).clicked() {
+                    action = Some(UpdateAction::Remind);
+                }
+            });
+        });
+    if action.is_none() && response.should_close() {
+        action = Some(UpdateAction::Remind);
+    }
+    action
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyAction {
+    Restart,
+    Close,
+    Dismiss,
+}
+
+fn ready_dialog(ctx: &egui::Context, version: &str, _preview: bool) -> Option<ReadyAction> {
+    let mut action = None;
+    let width = 456.0_f32.min((ctx.content_rect().width() - 64.0).max(280.0));
+    let response = egui::Modal::new(egui::Id::new("update_ready"))
+        .frame(egui::Frame::popup(&ctx.style()).inner_margin(24).corner_radius(12))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Update ready").size(23.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Keep using the app").clicked() {
+                        action = Some(ReadyAction::Dismiss);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(format!("GimpPaletteConverter {version}")).size(18.0).strong());
+                ui.label("The update has been downloaded and verified.");
+                ui.weak("Restart now to install and reopen the app, or close the app to install without restarting.");
+                #[cfg(gpc_dev_build)]
+                if _preview {
+                    ui.add_space(4.0);
+                    ui.weak("Debug preview · The app will not close or restart.");
+                }
+            });
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let button_width = ((width - 8.0) / 2.0).min(160.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(((width - button_width * 2.0 - 8.0) / 2.0).max(0.0));
+                if ui.add_sized([button_width, 36.0], egui::Button::new(egui::RichText::new("Restart now").color(Color32::WHITE)).fill(Color32::from_rgb(44, 91, 158))).clicked() {
+                    action = Some(ReadyAction::Restart);
+                }
+                if ui.add_sized([button_width, 36.0], egui::Button::new("Close app")).clicked() {
+                    action = Some(ReadyAction::Close);
+                }
+            });
+        });
+    if action.is_none() && response.should_close() {
+        action = Some(ReadyAction::Dismiss);
+    }
+    action
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,6 +339,13 @@ pub struct Preferences {
     pending: Option<crate::updater::PreparedUpdate>,
     pending_automatic: bool,
     restart_requested: bool,
+    ready_notice: bool,
+    #[cfg(gpc_dev_build)]
+    debug_update_preview: bool,
+    #[cfg(gpc_dev_build)]
+    debug_ready_preview: bool,
+    #[cfg(gpc_dev_build)]
+    debug_reminder_days: u16,
 }
 
 impl Preferences {
@@ -238,6 +384,13 @@ impl Preferences {
             pending: None,
             pending_automatic: false,
             restart_requested: false,
+            ready_notice: false,
+            #[cfg(gpc_dev_build)]
+            debug_update_preview: false,
+            #[cfg(gpc_dev_build)]
+            debug_ready_preview: false,
+            #[cfg(gpc_dev_build)]
+            debug_reminder_days: 3,
         }
     }
 
@@ -249,6 +402,25 @@ impl Preferences {
         if self.save_error.is_some() {
             self.open = true;
         }
+    }
+
+    #[cfg(gpc_dev_build)]
+    pub fn debug_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Debug", |ui| {
+            ui.weak(concat!("v", env!("GPC_DISPLAY_VERSION")));
+            ui.separator();
+            if ui.button("Preview update available…").clicked() {
+                self.debug_reminder_days = self.settings.reminder_days;
+                self.debug_update_preview = true;
+                self.debug_ready_preview = false;
+                ui.close();
+            }
+            if ui.button("Preview update ready…").clicked() {
+                self.debug_ready_preview = true;
+                self.debug_update_preview = false;
+                ui.close();
+            }
+        });
     }
 
     fn start_check(&mut self, ctx: &egui::Context, manual: bool) {
@@ -281,6 +453,7 @@ impl Preferences {
                 release.version
             );
             self.offer = None;
+            self.ready_notice = true;
             return;
         }
         self.download_error = None;
@@ -357,6 +530,7 @@ impl Preferences {
                         update.version
                     );
                     self.pending = Some(update);
+                    self.ready_notice = true;
                     self.pending_automatic = self.download_automatic;
                 }
                 Ok(_) => self.status = "The automatic update was cancelled.".into(),
@@ -384,9 +558,7 @@ impl Preferences {
                     } else if self.settings.automatic_checks
                         && self.settings.should_offer(&release.version, now())
                     {
-                        if self.settings.automatic_updates
-                            && !env!("GPC_DISPLAY_VERSION").contains("-dev.")
-                        {
+                        if self.settings.automatic_updates && !is_development_build() {
                             self.start_download(ctx, release, true);
                         } else {
                             self.offer = Some(release);
@@ -469,7 +641,7 @@ impl Preferences {
                                 egui::RichText::new("Download stable updates and install when the app closes.")
                                     .small().color(ui.visuals().weak_text_color()),
                             );
-                            if env!("GPC_DISPLAY_VERSION").contains("-dev.") {
+                            if is_development_build() {
                                 ui.weak("Development builds require Update now; automatic installation is paused.");
                             }
                             ui.horizontal(|ui| {
@@ -566,37 +738,59 @@ impl Preferences {
     }
 
     pub fn show_notification(&mut self, ctx: &egui::Context) {
-        if let Some(release) = self.offer.clone() {
-            let mut open = true;
-            let mut action = None;
-            let before_days = self.settings.reminder_days;
-            egui::Window::new("Update available")
-                .id(egui::Id::new("update"))
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(440.0).collapsible(false).resizable(false)
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.heading(format!("GimpPaletteConverter {}", release.version));
-                    ui.label("A newer version is available on GitHub.");
-                    ui.weak("Update now downloads and verifies the update. It installs when the app closes, or after Restart and update.");
-                    if let Some(error) = &self.download_error {
-                        ui.colored_label(Color32::from_rgb(220, 90, 75), error);
-                        ui.hyperlink_to("Open GitHub downloads", &release.url);
+        #[cfg(gpc_dev_build)]
+        {
+            if self.debug_ready_preview {
+                let mut version =
+                    Version::parse(env!("CARGO_PKG_VERSION")).expect("package version");
+                version.patch = version.patch.saturating_add(1);
+                if ready_dialog(ctx, &version.to_string(), true).is_some() {
+                    self.debug_ready_preview = false;
+                }
+                return;
+            }
+            if self.debug_update_preview {
+                let mut version =
+                    Version::parse(env!("CARGO_PKG_VERSION")).expect("package version");
+                version.patch = version.patch.saturating_add(1);
+                let release = Release {
+                    version: version.to_string(),
+                    tag: format!("v{version}"),
+                    url: REPOSITORY.into(),
+                    assets: Vec::new(),
+                };
+                if update_dialog(ctx, &release, None, &mut self.debug_reminder_days, true).is_some()
+                {
+                    self.debug_update_preview = false;
+                }
+                return;
+            }
+        }
+        if self.ready_notice {
+            if let Some(update) = &self.pending {
+                if let Some(action) = ready_dialog(ctx, &update.version, false) {
+                    self.ready_notice = false;
+                    if action != ReadyAction::Dismiss {
+                        self.restart_requested = action == ReadyAction::Restart;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("Remind me again in");
-                        ui.add(egui::DragValue::new(&mut self.settings.reminder_days).range(1..=30).suffix(" days"));
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Update now").clicked() { action = Some(0); }
-                        if ui.button("Skip this version").clicked() { action = Some(1); }
-                        if ui.button("Remind me later").clicked() { action = Some(2); }
-                    });
-                });
-            if action == Some(0) {
+                }
+                return;
+            }
+            self.ready_notice = false;
+        }
+        if let Some(release) = self.offer.clone() {
+            let before_days = self.settings.reminder_days;
+            let action = update_dialog(
+                ctx,
+                &release,
+                self.download_error.as_deref(),
+                &mut self.settings.reminder_days,
+                false,
+            );
+            if action == Some(UpdateAction::Update) {
                 self.start_download(ctx, release, false);
-            } else if action.is_some() || !open {
+            } else if action.is_some() {
                 if self
                     .pending
                     .as_ref()
@@ -605,7 +799,7 @@ impl Preferences {
                     self.pending = None;
                     self.pending_automatic = false;
                 }
-                if action == Some(1) {
+                if action == Some(UpdateAction::Skip) {
                     self.settings.skip(&release.version);
                     self.status = format!("Version {} was skipped.", release.version);
                 } else {
@@ -709,6 +903,107 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_center(shape, label)),
+            _ => None,
+        }
+    }
+
+    fn dialog_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(740.0, 540.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reminder_text_and_days_field_are_vertically_aligned() {
+        let ctx = egui::Context::default();
+        let release = Release {
+            version: "0.3.3".into(),
+            tag: "v0.3.3".into(),
+            url: REPOSITORY.into(),
+            assets: Vec::new(),
+        };
+        let mut days = 3;
+        let render = |ctx: &egui::Context| {
+            update_dialog(ctx, &release, None, &mut days, false);
+        };
+        let _ = ctx.run(dialog_input(Vec::new()), render);
+        let output = ctx.run(dialog_input(Vec::new()), |ctx| {
+            update_dialog(ctx, &release, None, &mut days, false);
+        });
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|shape| text_center(&shape.shape, "Remind me again in"))
+            .expect("reminder label");
+        let field = output
+            .shapes
+            .iter()
+            .find_map(|shape| text_center(&shape.shape, "3 days"))
+            .expect("reminder field");
+        assert!(
+            (label.y - field.y).abs() <= 2.0,
+            "Reminder controls must share a vertical center: {label:?}, {field:?}"
+        );
+    }
+
+    #[cfg(gpc_dev_build)]
+    #[test]
+    fn ready_preview_buttons_never_close_restart_or_schedule_an_update() {
+        for label in ["Restart now", "Close app"] {
+            let ctx = egui::Context::default();
+            let mut preferences = Preferences::new(&ctx);
+            preferences.debug_ready_preview = true;
+            let before = preferences.settings.clone();
+            let _ = ctx.run(dialog_input(Vec::new()), |ctx| {
+                preferences.show_notification(ctx)
+            });
+            let output = ctx.run(dialog_input(Vec::new()), |ctx| {
+                preferences.show_notification(ctx)
+            });
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| text_center(&shape.shape, label))
+                .expect("preview button");
+            for pressed in [true, false] {
+                let output = ctx.run(
+                    dialog_input(vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]),
+                    |ctx| preferences.show_notification(ctx),
+                );
+                assert!(output.viewport_output.values().all(|viewport| {
+                    !viewport
+                        .commands
+                        .iter()
+                        .any(|command| matches!(command, egui::ViewportCommand::Close))
+                }));
+            }
+            assert!(!preferences.debug_ready_preview);
+            assert!(!preferences.restart_requested);
+            assert!(preferences.pending.is_none());
+            assert!(preferences.download_receiver.is_none());
+            assert!(preferences.settings == before);
+        }
+    }
 
     #[test]
     fn automatic_updates_enable_checks_and_disabling_checks_disables_updates() {
